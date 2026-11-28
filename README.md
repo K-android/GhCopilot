@@ -7,11 +7,12 @@ A standalone hybrid **Rhino 8 + Grasshopper + Rhino.Inside.Revit** AI copilot (`
 ## Key Capabilities
 
 ### 1. Direct Rhino 8 Mode (No Grasshopper Required)
-Create, deform, boolean, organize, and render native Rhino 8 geometry directly via `RhinoDoc` in a single native Rhino `Ctrl+Z` undo transaction (up to **250 operations per turn** across **49 operations**):
+Create, deform, boolean, organize, and render native Rhino 8 geometry directly via `RhinoDoc` in a single native Rhino `Ctrl+Z` undo transaction (up to **250 operations per turn** across **55 operations**):
 - **Curves & Profiles**: `add_point`, `add_line`, `add_arc` (3-point or center/radius/sweep), `add_circle`, `add_ellipse`, `add_polygon` (3–128 sides), `add_rectangle`, `add_polyline` (polylines & smooth NURBS curves), `add_helix` (cylindrical & conical spirals), `offset_curve`.
 - **Surfaces, Solids, Sweeps & Shells**: `add_box`, `add_sphere`, `add_cylinder`, `add_cone`, `add_torus`, `extrude`, `loft`, `revolve`, `sweep1`, `pipe` (uniform or tapered), `planar_srf` (with inner holes), `cap_planar_holes`, `offset_surface`.
 - **Booleans, Fillets & Contour Slicing**: `boolean_union`, `boolean_difference`, `boolean_intersection`, `fillet_edges` (fillet or chamfer), `contour_slice` (contour curves or extruded floor slabs/ribs).
 - **Transforms, Space Morphs & Arrays**: `move`, `rotate`, `scale`, `mirror`, `twist`, `taper`, `copy`, `array_linear`, `array_polar` (up to 500 instances), `delete`.
+- **Geometry Healing, Analysis & BIM Metadata**: `join_breps`, `flip_normals`, `rebuild_curve`, `set_user_text`, `analyze_geometry`, `check_intersections`.
 - **Layers, Attributes & Viewport**: `create_layer` (nested `Parent::Child`), `set_layer`, `set_color`, `rename`, `select`, `hide`, `show`, `set_display_mode`, `zoom`, `set_view`, `set_camera`.
 
 ### 2. Grasshopper & Third-Party Plugin Component-First Wiring
@@ -28,7 +29,7 @@ Create, deform, boolean, organize, and render native Rhino 8 geometry directly v
 
 ### 4. Standalone-First + Optional Headless Bridge
 - **Standalone by Default**: Runs independently inside **Rhino 8** and **Rhino.Inside.Revit** with zero dependency on Revit add-ins or BIM Control Room.
-- **Headless NamedPipe Bridge (`GhCopilot.Headless.<PID>`)**: Automatically exposes a local NamedPipe server (`HeadlessBridgeServer` + `GhCopilotHeadless` command) so external orchestrators such as **BIM Command Center** can route Grasshopper/Rhino prompts to the active Rhino or Rhino.Inside.Revit session.
+- **Headless NamedPipe Bridge (`GhCopilot.Headless.<PID>`)**: Automatically exposes a local NamedPipe server (`HeadlessBridgeServer` + `GhCopilotHeadless` command) with an integrated **post-execution verification & auto-repair loop** so external orchestrators — specifically **Mantis** in **BIM Command Center v2.0** (consuming the shared **`Copilot.Core`** assembly) — can route Rhino/Grasshopper prompts to the active Rhino or Rhino.Inside.Revit session.
 - **Shared Key & Endpoint Settings**: Uses `SharedCopilotPaths` and DPAPI-encrypted `SecretStore` (`%LOCALAPPDATA%\GhCopilot\`) and supports `--company-endpoint <url>` in the installer so shared credentials and optional Control Room endpoints stay synchronized.
 
 ---
@@ -47,10 +48,10 @@ See [docs/INSTALL.md](docs/INSTALL.md) and [docs/CHAT.md](docs/CHAT.md) for full
 
 ## Solution Architecture
 
-- `src/GhCopilot.Core/` (`net8.0;net7.0;net48`): Zero Rhino/Grasshopper dependencies — `IndexStore`, `Retriever` (BM25 + plugin/Revit/company boosting), `CompanyLibraryScanner`, `GraphSpec`, `GraphPatch`, `TypeCompat`, `GraphValidator`, `SchemaBuilder`, `PromptBuilder`, `ChatPromptBuilder`, `RhinoActionPlan`, `RhinoPromptBuilder`, `IActionPlan`, `HeadlessProtocol`, `LlmClient` (multimodal Gemini/Claude/OpenAI with token/duration tracking), `RepairLoop`, `SecretStore` (DPAPI), `SharedCopilotPaths`, `AppSettings`, `PayloadAuditLogger`.
+- `src/GhCopilot.Core/` (`Copilot.Core.csproj` → `Copilot.Core.dll`, targeting `net8.0;net7.0;net48`, shared by both **GH Copilot** and **BIM Command Center**): Zero Rhino/Grasshopper dependencies — `IndexStore`, `Retriever` (BM25 + plugin/Revit/company boosting), `CompanyLibraryScanner`, `GraphSpec`, `GraphPatch`, `TypeCompat`, `GraphValidator`, `SchemaBuilder`, `PromptBuilder`, `ChatPromptBuilder`, `RhinoActionPlan`, `RhinoPromptBuilder`, `IActionPlan`, `HeadlessProtocol`, `LlmClient` (multimodal Gemini/Claude/OpenAI with token/duration tracking), `RepairLoop`, `SecretStore` (DPAPI), `SharedCopilotPaths`, `AppSettings`, `PayloadAuditLogger`.
 - `src/GhCopilot.Rhino/` (`net48;net7.0-windows` → `.rhp`): Native Rhino 8 `PlugIn` (`LoadTime.AtStartup`), `GhCopilot` command, `GhCopilotHeadlessCommand`, `HeadlessBridgeServer`, `RhinoHostBridge`, `RhinoActionExecutor`, and dockable `CopilotDockPanel`.
 - `src/GhCopilot.Gh/` (`net48;net7.0-windows` → `.gha`): `GH_AssemblyInfo`, `GH_AssemblyPriority`, `ProxyScanner`, `ParamHydrator`, `UserObjectFolderLoader`, `GrasshopperHostBridge`, `ChatTurnTransaction`, `CanvasSpawner`, `WireConnector`, `GroupPreview`, `CanvasSerializer`, `RhinoViewportInspector`, `PythonScriptSpawner`, and `Eto.Forms` UI (`CopilotPanel`, `PromptTab`, `WhatsAppChatControl`, `SettingsTab`, `PreviewBar`).
-- `src/GhCopilot.Tests/` (`xunit`): Automated unit tests (`dotnet test`).
+- `src/GhCopilot.Tests/` (`xunit`): Automated unit tests (`dotnet test`, 224 passing tests).
 - `tools/`: `deploy.ps1`, `build-yak.ps1`, `build-installer.ps1`, `UiSmokeTest/`, and `Installer/`.
 - `docs/`: [CHAT.md](docs/CHAT.md), [INSTALL.md](docs/INSTALL.md), [EVALS.md](docs/EVALS.md), and [OPEN_QUESTIONS.md](docs/OPEN_QUESTIONS.md).
 
