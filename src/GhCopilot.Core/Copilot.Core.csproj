@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFrameworks>net8.0;net7.0;net48</TargetFrameworks>
-    <AssemblyName>GhCopilot.Core</AssemblyName>
+    <AssemblyName>Copilot.Core</AssemblyName>
     <RootNamespace>GhCopilot.Core</RootNamespace>
     <Version>0.1.0</Version>
   </PropertyGroup>

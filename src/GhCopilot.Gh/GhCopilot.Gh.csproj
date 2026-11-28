@@ -11,7 +11,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\GhCopilot.Core\GhCopilot.Core.csproj" />
+    <ProjectReference Include="..\GhCopilot.Core\Copilot.Core.csproj" />
   </ItemGroup>
 
   <ItemGroup>

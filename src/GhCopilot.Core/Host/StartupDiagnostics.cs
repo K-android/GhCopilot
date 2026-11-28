@@ -38,7 +38,7 @@ namespace GhCopilot.Core.Host
             foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
             {
                 string? name = assembly.GetName().Name;
-                if (name != "Eto" && name != "Eto.Wpf" && name != "RhinoCommon" && name != "GhCopilot.Core") continue;
+                if (name != "Eto" && name != "Eto.Wpf" && name != "RhinoCommon" && name != "Copilot.Core" && name != "GhCopilot.Core") continue;
                 try { Write("Loaded assembly: " + assembly.FullName + " @ " + assembly.Location); }
                 catch (Exception) { }
             }
