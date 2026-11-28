@@ -128,6 +128,13 @@ namespace GhCopilot.Core.Llm
                   * zoom: scope ('extents'|'selected', default 'extents')
                   * set_view: viewName ('Perspective'|'Top'|'Front'|'Right'|'Left'|'Back'|'Bottom'|'TwoPointPerspective')
                   * set_camera: cameraLocation [x,y,z], cameraTarget [x,y,z]
+                - Geometry Analysis, Healing & BIM Metadata:
+                  * join_breps: joins target Breps/surfaces into closed polysurfaces (optional target, tolerance, layer, name, color)
+                  * flip_normals: flips/orients outward normals on Breps/surfaces/meshes (optional target)
+                  * rebuild_curve: rebuilds NURBS curves cleanly (optional target, pointCount default 24, degree default 3)
+                  * set_user_text: attaches BIM metadata key/value via userTextKey and userTextValue on target objects (optional target)
+                  * analyze_geometry: read-only analysis returning bounds, area, volume, solid/open status, naked edges, and validity (optional target)
+                  * check_intersections: read-only Brep/Brep clash check between target and subtractTarget (or all pairs in target)
 
                 RULES:
                 1. Target selectors: 'selected', 'last_created' (objects created by the immediately preceding creation op), 'turn_created' (all objects created so far in this turn), 'all', 'layer:<layerName>', 'name:<name>' (supports pipe-separated 'name:A|B|C'), or 'type:<point|curve|brep|extrusion|surface|mesh|polysurface|solid|subd>'.

@@ -130,6 +130,11 @@ namespace GhCopilot.Rhino.Host
                         return missing;
                     }
 
+                    var steps = new System.Collections.Generic.List<string>
+                    {
+                        "1. Resolved Rhino Direct execution mode"
+                    };
+
                     CopilotGenerationResponse resp = rhinoBridge is IHeadlessChatBridge headlessRhino
                         ? await headlessRhino.SendHeadlessChatAsync(
                             request.Prompt,
@@ -141,7 +146,46 @@ namespace GhCopilot.Rhino.Host
                             explainOnly: false,
                             timeoutCts.Token).ConfigureAwait(false);
 
-                    return MapResponse(resp, host);
+                    steps.Add(resp.IsSuccess
+                        ? $"2. Executed Rhino actions ({resp.NodeCount} object(s))"
+                        : $"2. Initial pass reported issues: {resp.StatusLine}");
+
+                    // Phase 1 Verify & Self-Repair Loop: if execution failed or returned validator errors in auto mode, attempt 1 targeted repair
+                    if (!resp.IsSuccess && request.SkipPlanFirst && rhinoBridge is IHeadlessChatBridge repairRhino && !timeoutCts.IsCancellationRequested)
+                    {
+                        string diag = string.Join("; ", resp.ValidatorWarnings.Count > 0 ? resp.ValidatorWarnings : new[] { resp.StatusLine ?? "Execution error" });
+                        string repairPrompt = $"{request.Prompt}\n\n[AUTO-REPAIR DIAGNOSTIC FROM PREVIOUS ATTEMPT]: {diag}. Please correct the RhinoActionPlan using valid geometry/selectors and retry.";
+                        steps.Add("3. Auto-repair loop retrying with Rhino diagnostic feedback");
+                        CopilotGenerationResponse retryResp = await repairRhino.SendHeadlessChatAsync(
+                            repairPrompt,
+                            skipPlanFirst: true,
+                            captureViewport: false,
+                            timeoutCts.Token).ConfigureAwait(false);
+                        if (retryResp.IsSuccess)
+                        {
+                            retryResp.PromptTokens += resp.PromptTokens;
+                            retryResp.ResponseTokens += resp.ResponseTokens;
+                            retryResp.DurationMs += resp.DurationMs;
+                            resp = retryResp;
+                            steps.Add($"4. Verified repair succeeded ({resp.NodeCount} object(s))");
+                        }
+                        else
+                        {
+                            steps.Add("4. Auto-repair attempt did not fully resolve errors");
+                        }
+                    }
+                    else if (resp.IsSuccess)
+                    {
+                        string verifyMsg = RunQuickRhinoGeometryVerification();
+                        if (!string.IsNullOrWhiteSpace(verifyMsg))
+                        {
+                            steps.Add("3. Verified RhinoDoc geometry: " + verifyMsg);
+                        }
+                    }
+
+                    HeadlessPromptResponse mapped = MapResponse(resp, host);
+                    mapped.Steps.AddRange(steps);
+                    return mapped;
                 }
 
                 IGrasshopperHostBridge? ghBridge = CopilotHostRegistry.GrasshopperBridge;
@@ -184,7 +228,12 @@ namespace GhCopilot.Rhino.Host
                     ghResp = await ghBridge.RunPromptAsync(request.Prompt, timeoutCts.Token).ConfigureAwait(false);
                 }
 
-                return MapResponse(ghResp, host);
+                HeadlessPromptResponse ghMapped = MapResponse(ghResp, host);
+                ghMapped.Steps.Add("1. Resolved Grasshopper execution mode");
+                ghMapped.Steps.Add(ghResp.IsSuccess
+                    ? $"2. Built/updated Grasshopper definition ({ghResp.NodeCount} node(s))"
+                    : $"2. Grasshopper execution returned errors: {ghResp.StatusLine}");
+                return ghMapped;
             }
             catch (OperationCanceledException)
             {
@@ -265,6 +314,35 @@ namespace GhCopilot.Rhino.Host
             }
 
             return CopilotHostRegistry.GrasshopperBridge;
+        }
+
+        private static string RunQuickRhinoGeometryVerification()
+        {
+            string summary = string.Empty;
+            try
+            {
+                RhinoApp.InvokeOnUiThread((Action)(() =>
+                {
+                    RhinoDoc? doc = RhinoDoc.ActiveDoc;
+                    if (doc is null) return;
+                    int invalidCount = 0;
+                    int openBreps = 0;
+                    int total = 0;
+                    foreach (global::Rhino.DocObjects.RhinoObject obj in doc.Objects)
+                    {
+                        if (obj is null || obj.IsDeleted) continue;
+                        total++;
+                        if (obj.Geometry != null && !obj.Geometry.IsValid) invalidCount++;
+                        if (obj.Geometry is global::Rhino.Geometry.Brep b && !b.IsSolid) openBreps++;
+                    }
+                    summary = $"{total} doc object(s), {invalidCount} invalid, {openBreps} open Brep(s)";
+                }));
+            }
+            catch (Exception)
+            {
+                // Best-effort verification.
+            }
+            return summary;
         }
 
         private static HeadlessPromptResponse MapResponse(CopilotGenerationResponse resp, string host)

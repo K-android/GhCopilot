@@ -14,7 +14,7 @@ namespace GhCopilot.Core.Rhino
     public sealed class RhinoActionPlan : IActionPlan
     {
         private static readonly HashSet<string> ReadOnlyOps = new HashSet<string>(
-            new[] { "select", "zoom", "set_view", "set_camera", "set_display_mode" },
+            new[] { "select", "zoom", "set_view", "set_camera", "set_display_mode", "analyze_geometry", "check_intersections" },
             StringComparer.OrdinalIgnoreCase);
 
         [JsonPropertyName("ops")]
@@ -225,6 +225,21 @@ namespace GhCopilot.Core.Rhino
 
         [JsonPropertyName("clearFirst")]
         public bool? ClearFirst { get; set; }
+
+        [JsonPropertyName("userTextKey")]
+        public string? UserTextKey { get; set; }
+
+        [JsonPropertyName("userTextValue")]
+        public string? UserTextValue { get; set; }
+
+        [JsonPropertyName("pointCount")]
+        public int? PointCount { get; set; }
+
+        [JsonPropertyName("degree")]
+        public int? Degree { get; set; }
+
+        [JsonPropertyName("tolerance")]
+        public double? Tolerance { get; set; }
     }
 
     public sealed class RhinoActionValidationResult
@@ -300,7 +315,13 @@ namespace GhCopilot.Core.Rhino
             "set_display_mode",
             "zoom",
             "set_view",
-            "set_camera"
+            "set_camera",
+            "join_breps",
+            "flip_normals",
+            "rebuild_curve",
+            "set_user_text",
+            "analyze_geometry",
+            "check_intersections"
         };
 
         private static readonly HashSet<string> SupportedOps = new HashSet<string>(
@@ -774,6 +795,40 @@ namespace GhCopilot.Core.Rhino
                         errors.Add($"{prefix}: 'cameraLocation' and 'cameraTarget' must not be identical.");
                     }
                     break;
+
+                case "join_breps":
+                    if (op.Tolerance.HasValue && !IsPositiveFinite(op.Tolerance.Value))
+                    {
+                        errors.Add($"{prefix}: 'tolerance' must be a positive finite number.");
+                    }
+                    break;
+
+                case "rebuild_curve":
+                    if (op.PointCount.HasValue && (op.PointCount.Value < 2 || op.PointCount.Value > MaxPolylinePoints))
+                    {
+                        errors.Add($"{prefix}: 'pointCount' must be between 2 and {MaxPolylinePoints}.");
+                    }
+                    if (op.Degree.HasValue && (op.Degree.Value < 1 || op.Degree.Value > 11))
+                    {
+                        errors.Add($"{prefix}: 'degree' must be between 1 and 11.");
+                    }
+                    break;
+
+                case "set_user_text":
+                    if (string.IsNullOrWhiteSpace(op.UserTextKey))
+                    {
+                        errors.Add($"{prefix}: 'userTextKey' is required.");
+                    }
+                    if (op.UserTextValue is null)
+                    {
+                        errors.Add($"{prefix}: 'userTextValue' is required.");
+                    }
+                    break;
+
+                case "flip_normals":
+                case "analyze_geometry":
+                case "check_intersections":
+                    break;
             }
         }
 
@@ -965,7 +1020,12 @@ namespace GhCopilot.Core.Rhino
                                 copy = boolean,
                                 keepCutters = boolean,
                                 visible = boolean,
-                                clearFirst = boolean
+                                clearFirst = boolean,
+                                userTextKey = text,
+                                userTextValue = text,
+                                pointCount = integer,
+                                degree = integer,
+                                tolerance = number
                             },
                             required = new[] { "op" }
                         }

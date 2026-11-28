@@ -1467,6 +1467,214 @@ namespace GhCopilot.Rhino.Host
                     result.AppliedNotes.Add("Updated viewport camera");
                     break;
                 }
+
+                case "join_breps":
+                {
+                    List<RhinoObject> targets = ResolveTargets(doc, op.Target, turnCreatedIds, latestOpIds, defaultToAllWhenShow: false, preferMultipleTurnCreated: true);
+                    var breps = new List<Brep>();
+                    var consumed = new List<RhinoObject>();
+                    foreach (RhinoObject obj in targets)
+                    {
+                        Brep? b = obj.Geometry as Brep ?? (obj.Geometry as Extrusion)?.ToBrep() ?? (obj.Geometry as Surface)?.ToBrep();
+                        if (b != null && b.IsValid)
+                        {
+                            breps.Add(b);
+                            consumed.Add(obj);
+                        }
+                    }
+                    if (breps.Count < 2)
+                    {
+                        result.Warnings.Add("join_breps requires at least 2 Brep/Surface/Extrusion objects.");
+                        break;
+                    }
+                    double tol = op.Tolerance ?? doc.ModelAbsoluteTolerance;
+                    if (tol <= 0) tol = 0.01;
+                    Brep[]? joined = Brep.JoinBreps(breps, tol);
+                    if (joined == null || joined.Length == 0)
+                    {
+                        result.Warnings.Add("join_breps did not produce any joined Breps.");
+                        break;
+                    }
+                    ObjectAttributes attrs = BuildAttributes(doc, op, result);
+                    int created = 0;
+                    foreach (Brep jb in joined)
+                    {
+                        if (jb != null && jb.IsValid)
+                        {
+                            Guid id = doc.Objects.AddBrep(jb, attrs);
+                            if (id != Guid.Empty)
+                            {
+                                turnCreatedIds.Add(id);
+                                result.CreatedCount++;
+                                created++;
+                            }
+                        }
+                    }
+                    if (created > 0)
+                    {
+                        foreach (RhinoObject oldObj in consumed)
+                        {
+                            if (doc.Objects.Delete(oldObj, quiet: true)) result.DeletedCount++;
+                        }
+                        result.AppliedNotes.Add($"Joined {consumed.Count} Brep(s) into {created} polysurface(s)");
+                    }
+                    break;
+                }
+
+                case "flip_normals":
+                {
+                    List<RhinoObject> targets = ResolveTargets(doc, op.Target, turnCreatedIds, latestOpIds, defaultToAllWhenShow: false, preferMultipleTurnCreated: true);
+                    int flipped = 0;
+                    foreach (RhinoObject obj in targets)
+                    {
+                        if (obj.Geometry is Brep b)
+                        {
+                            Brep dup = b.DuplicateBrep();
+                            if (dup.IsSolid)
+                            {
+                                if (dup.SolidOrientation == BrepSolidOrientation.Inward) dup.Flip();
+                            }
+                            else
+                            {
+                                dup.Flip();
+                            }
+                            if (doc.Objects.Replace(obj.Id, dup)) flipped++;
+                        }
+                        else if (obj.Geometry is Mesh m)
+                        {
+                            Mesh dup = m.DuplicateMesh();
+                            dup.Flip(true, true, true);
+                            if (doc.Objects.Replace(obj.Id, dup)) flipped++;
+                        }
+                    }
+                    result.ModifiedCount += flipped;
+                    if (flipped == 0) result.Warnings.Add("flip_normals found no Brep/Mesh objects needing normal orientation flip.");
+                    else result.AppliedNotes.Add($"Oriented/flipped normals on {flipped} object(s)");
+                    break;
+                }
+
+                case "rebuild_curve":
+                {
+                    List<RhinoObject> targets = ResolveTargets(doc, op.Target, turnCreatedIds, latestOpIds, defaultToAllWhenShow: false, preferMultipleTurnCreated: true);
+                    int ptCount = Math.Max(2, Math.Min(500, op.PointCount ?? 24));
+                    int deg = Math.Max(1, Math.Min(11, op.Degree ?? 3));
+                    int rebuiltCount = 0;
+                    foreach (RhinoObject obj in targets)
+                    {
+                        if (obj.Geometry is Curve c)
+                        {
+                            int effDeg = Math.Min(deg, ptCount - 1);
+                            NurbsCurve? rebuilt = c.Rebuild(ptCount, effDeg, preserveTangents: true);
+                            if (rebuilt != null && rebuilt.IsValid && doc.Objects.Replace(obj.Id, rebuilt))
+                            {
+                                rebuiltCount++;
+                            }
+                        }
+                    }
+                    result.ModifiedCount += rebuiltCount;
+                    if (rebuiltCount == 0) result.Warnings.Add("rebuild_curve found no valid curves to rebuild.");
+                    else result.AppliedNotes.Add($"Rebuilt {rebuiltCount} curve(s) ({ptCount} pts, deg {deg})");
+                    break;
+                }
+
+                case "set_user_text":
+                {
+                    List<RhinoObject> targets = ResolveTargets(doc, op.Target, turnCreatedIds, latestOpIds, defaultToAllWhenShow: false, preferMultipleTurnCreated: true);
+                    string key = (op.UserTextKey ?? string.Empty).Trim();
+                    string val = op.UserTextValue ?? string.Empty;
+                    int tagged = 0;
+                    foreach (RhinoObject obj in targets)
+                    {
+                        ObjectAttributes attrs = obj.Attributes.Duplicate();
+                        attrs.SetUserString(key, val);
+                        if (doc.Objects.ModifyAttributes(obj, attrs, quiet: true)) tagged++;
+                    }
+                    result.ModifiedCount += tagged;
+                    if (tagged == 0) result.Warnings.Add($"set_user_text found no targets for '{key}'.");
+                    else result.AppliedNotes.Add($"Set UserText '{key}={val}' on {tagged} object(s)");
+                    break;
+                }
+
+                case "analyze_geometry":
+                {
+                    List<RhinoObject> targets = ResolveTargets(doc, op.Target, turnCreatedIds, latestOpIds, defaultToAllWhenShow: false, preferMultipleTurnCreated: true);
+                    if (targets.Count == 0)
+                    {
+                        result.Warnings.Add("analyze_geometry found no target objects.");
+                        break;
+                    }
+                    int closedSolids = 0, openBreps = 0, invalidCount = 0, totalNakedEdges = 0;
+                    double totalArea = 0, totalVolume = 0;
+                    BoundingBox unionBox = BoundingBox.Empty;
+                    foreach (RhinoObject obj in targets)
+                    {
+                        GeometryBase g = obj.Geometry;
+                        if (g == null) continue;
+                        if (!g.IsValid) invalidCount++;
+                        unionBox.Union(g.GetBoundingBox(true));
+                        Brep? b = g as Brep ?? (g as Extrusion)?.ToBrep() ?? (g as Surface)?.ToBrep();
+                        if (b != null)
+                        {
+                            if (b.IsSolid) closedSolids++;
+                            else
+                            {
+                                openBreps++;
+                                totalNakedEdges += b.Edges.Count(e => e.Valence == EdgeAdjacency.Naked);
+                            }
+                            try { var amp = AreaMassProperties.Compute(b); if (amp != null) totalArea += amp.Area; } catch { }
+                            if (b.IsSolid)
+                            {
+                                try { var vmp = VolumeMassProperties.Compute(b); if (vmp != null) totalVolume += vmp.Volume; } catch { }
+                            }
+                        }
+                    }
+                    string dims = unionBox.IsValid
+                        ? $"{unionBox.Max.X - unionBox.Min.X:F2} x {unionBox.Max.Y - unionBox.Min.Y:F2} x {unionBox.Max.Z - unionBox.Min.Z:F2} {doc.ModelUnitSystem}"
+                        : "n/a";
+                    string summary = $"Analyzed {targets.Count} obj(s): Bounds={dims}, Solids={closedSolids}, OpenBreps={openBreps} (nakedEdges={totalNakedEdges}), Invalid={invalidCount}, Area={totalArea:F2}, Vol={totalVolume:F2}";
+                    result.AppliedNotes.Add(summary);
+                    if (invalidCount > 0 || openBreps > 0)
+                    {
+                        result.Warnings.Add(summary);
+                    }
+                    break;
+                }
+
+                case "check_intersections":
+                {
+                    List<RhinoObject> setA = ResolveTargets(doc, op.Target, turnCreatedIds, latestOpIds, defaultToAllWhenShow: false, preferMultipleTurnCreated: true);
+                    List<RhinoObject> setB = !string.IsNullOrWhiteSpace(op.SubtractTarget)
+                        ? ResolveTargets(doc, op.SubtractTarget, turnCreatedIds, latestOpIds, defaultToAllWhenShow: false, preferMultipleTurnCreated: true)
+                        : setA;
+                    double tol = op.Tolerance ?? doc.ModelAbsoluteTolerance;
+                    if (tol <= 0) tol = 0.01;
+                    int clashes = 0;
+                    var seenPairs = new HashSet<string>();
+                    foreach (RhinoObject a in setA.Take(40))
+                    {
+                        Brep? ba = a.Geometry as Brep ?? (a.Geometry as Extrusion)?.ToBrep();
+                        if (ba == null) continue;
+                        BoundingBox boxA = ba.GetBoundingBox(false);
+                        foreach (RhinoObject b in setB.Take(40))
+                        {
+                            if (a.Id == b.Id) continue;
+                            string pairKey = a.Id.CompareTo(b.Id) < 0 ? $"{a.Id}|{b.Id}" : $"{b.Id}|{a.Id}";
+                            if (!seenPairs.Add(pairKey)) continue;
+                            Brep? bb = b.Geometry as Brep ?? (b.Geometry as Extrusion)?.ToBrep();
+                            if (bb == null) continue;
+                            if (!BoundingBox.Intersection(boxA, bb.GetBoundingBox(false)).IsValid) continue;
+                            if (global::Rhino.Geometry.Intersect.Intersection.BrepBrep(ba, bb, tol, out Curve[]? curves, out Point3d[]? pts) &&
+                                ((curves != null && curves.Length > 0) || (pts != null && pts.Length > 0)))
+                            {
+                                clashes++;
+                            }
+                        }
+                    }
+                    string clashMsg = $"Intersection check across {setA.Count} x {setB.Count} objects: {clashes} clash pair(s) detected.";
+                    result.AppliedNotes.Add(clashMsg);
+                    if (clashes > 0) result.Warnings.Add(clashMsg);
+                    break;
+                }
             }
         }
 

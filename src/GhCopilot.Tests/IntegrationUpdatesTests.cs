@@ -395,6 +395,54 @@ namespace GhCopilot.Tests
             }
         }
 
+        [Fact]
+        public void Phase2_RhinoActionPlan_ValidatesHealingAnalysisAndUserTextOps()
+        {
+            var plan = new RhinoActionPlan
+            {
+                Explanation = "Analyze, heal, tag, and clash-check geometry",
+                Ops = new List<RhinoActionOp>
+                {
+                    new RhinoActionOp { Op = "analyze_geometry", Target = "selected" },
+                    new RhinoActionOp { Op = "join_breps", Target = "layer:Facade", Tolerance = 0.01 },
+                    new RhinoActionOp { Op = "flip_normals", Target = "last_created" },
+                    new RhinoActionOp { Op = "rebuild_curve", Target = "type:curve", PointCount = 20, Degree = 3 },
+                    new RhinoActionOp { Op = "set_user_text", Target = "last_created", UserTextKey = "RevitCategory", UserTextValue = "Walls" },
+                    new RhinoActionOp { Op = "check_intersections", Target = "layer:Facade", SubtractTarget = "layer:Structure" }
+                }
+            };
+
+            RhinoActionValidationResult valid = RhinoActionPlanValidator.Validate(plan);
+            Assert.True(valid.IsValid, string.Join("; ", valid.Errors));
+            Assert.True(plan.HasWriteOperations);
+
+            var readOnlyAnalysis = new RhinoActionPlan
+            {
+                Ops = new List<RhinoActionOp>
+                {
+                    new RhinoActionOp { Op = "analyze_geometry", Target = "all" },
+                    new RhinoActionOp { Op = "check_intersections", Target = "selected" }
+                }
+            };
+            Assert.False(readOnlyAnalysis.HasWriteOperations);
+
+            var badUserText = new RhinoActionPlan
+            {
+                Ops = new List<RhinoActionOp>
+                {
+                    new RhinoActionOp { Op = "set_user_text", Target = "selected" }
+                }
+            };
+            Assert.False(RhinoActionPlanValidator.Validate(badUserText).IsValid);
+
+            var resp = new HeadlessPromptResponse { Status = "ok", Summary = "Done" };
+            resp.Steps.Add("1. Observed scene");
+            string json = JsonSerializer.Serialize(resp);
+            var roundtrip = JsonSerializer.Deserialize<HeadlessPromptResponse>(json);
+            Assert.NotNull(roundtrip);
+            Assert.Single(roundtrip!.Steps);
+        }
+
         private sealed class StubHttpMessageHandler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _responder;
