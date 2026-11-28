@@ -13,7 +13,8 @@ namespace GhCopilot.Core.Host
     {
         Auto,
         RhinoDirect,
-        Grasshopper
+        Grasshopper,
+        Grasshopper2
     }
 
     /// <summary>

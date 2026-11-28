@@ -2,7 +2,7 @@ param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
 
-    [ValidateSet('net48', 'net7.0-windows')]
+    [ValidateSet('net48', 'net7.0-windows', 'net8.0-windows')]
     [string]$TargetFramework = 'net48'
 )
 
@@ -15,6 +15,8 @@ $ghProjectDir = Join-Path $repoRoot 'src\GhCopilot.Gh'
 $forbiddenHostDlls = @(
     'RhinoCommon.dll',
     'Grasshopper.dll',
+    'Grasshopper2.dll',
+    'GrasshopperIO.dll',
     'GH_IO.dll',
     'Eto.dll',
     'Rhino.UI.dll',

@@ -443,6 +443,21 @@ namespace GhCopilot.Tests
             Assert.Single(roundtrip!.Steps);
         }
 
+        [Fact]
+        public void Phase3_CopilotWorkMode_SupportsGrasshopper2()
+        {
+            Assert.True(Enum.IsDefined(typeof(CopilotWorkMode), CopilotWorkMode.Grasshopper2));
+            var req = new HeadlessPromptRequest
+            {
+                Prompt = "Create a parametric attractor grid in Grasshopper 2",
+                Mode = "grasshopper2"
+            };
+            string json = JsonSerializer.Serialize(req);
+            HeadlessPromptRequest? parsed = JsonSerializer.Deserialize<HeadlessPromptRequest>(json);
+            Assert.NotNull(parsed);
+            Assert.Equal("grasshopper2", parsed!.Mode);
+        }
+
         private sealed class StubHttpMessageHandler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _responder;

@@ -87,6 +87,17 @@ namespace GhCopilot.Rhino.Host
                 // Fallback below.
             }
 
+            try
+            {
+                int exeVer = RhinoApp.ExeVersion;
+                if (exeVer >= 9) return "Rhino9";
+                if (exeVer == 7) return "Rhino7";
+            }
+            catch (Exception)
+            {
+                // Fallback below.
+            }
+
             return "Rhino8";
         }
 
@@ -188,10 +199,43 @@ namespace GhCopilot.Rhino.Host
                     return mapped;
                 }
 
+                if (mode == CopilotWorkMode.Grasshopper2)
+                {
+                    IGrasshopperHostBridge? gh2Bridge = CopilotHostRegistry.Grasshopper2Bridge
+                        ?? await EnsureGrasshopper2LoadedAsync(timeoutCts.Token).ConfigureAwait(false);
+
+                    if (gh2Bridge is null)
+                    {
+                        var missingGh2 = new HeadlessPromptResponse
+                        {
+                            Status = "error",
+                            Summary = "Grasshopper 2 host bridge is unavailable. Open Grasshopper 2 in Rhino 9 or send mode='grasshopper' / mode='rhino'.",
+                            Host = host
+                        };
+                        missingGh2.Errors.Add(missingGh2.Summary);
+                        return missingGh2;
+                    }
+
+                    CopilotGenerationResponse gh2Resp = await InvokeGhBridgeAsync(gh2Bridge, request, timeoutCts.Token).ConfigureAwait(false);
+                    HeadlessPromptResponse gh2Mapped = MapResponse(gh2Resp, host);
+                    gh2Mapped.Steps.Add("1. Resolved Grasshopper 2 execution mode");
+                    gh2Mapped.Steps.Add(gh2Resp.IsSuccess
+                        ? $"2. Built/updated Grasshopper 2 definition ({gh2Resp.NodeCount} node(s))"
+                        : $"2. Grasshopper 2 execution returned errors: {gh2Resp.StatusLine}");
+                    return gh2Mapped;
+                }
+
                 IGrasshopperHostBridge? ghBridge = CopilotHostRegistry.GrasshopperBridge;
                 if (ghBridge is null)
                 {
                     ghBridge = await EnsureGrasshopperLoadedAsync(timeoutCts.Token).ConfigureAwait(false);
+                }
+
+                bool fellBackToGh2 = false;
+                if (ghBridge is null && CopilotHostRegistry.Grasshopper2Bridge != null)
+                {
+                    ghBridge = CopilotHostRegistry.Grasshopper2Bridge;
+                    fellBackToGh2 = true;
                 }
 
                 if (ghBridge is null)
@@ -206,33 +250,14 @@ namespace GhCopilot.Rhino.Host
                     return missingGh;
                 }
 
-                CopilotGenerationResponse ghResp;
-                if (ghBridge is IHeadlessChatBridge headlessGh)
-                {
-                    ghResp = await headlessGh.SendHeadlessChatAsync(
-                        request.Prompt,
-                        request.SkipPlanFirst,
-                        request.CaptureViewport,
-                        timeoutCts.Token).ConfigureAwait(false);
-                }
-                else if (ghBridge is IChatHostBridge chatGh)
-                {
-                    ghResp = await chatGh.SendChatAsync(
-                        request.Prompt,
-                        ChatAction.Message,
-                        useRhinoSelection: false,
-                        timeoutCts.Token).ConfigureAwait(false);
-                }
-                else
-                {
-                    ghResp = await ghBridge.RunPromptAsync(request.Prompt, timeoutCts.Token).ConfigureAwait(false);
-                }
-
+                CopilotGenerationResponse ghResp = await InvokeGhBridgeAsync(ghBridge, request, timeoutCts.Token).ConfigureAwait(false);
                 HeadlessPromptResponse ghMapped = MapResponse(ghResp, host);
-                ghMapped.Steps.Add("1. Resolved Grasshopper execution mode");
+                ghMapped.Steps.Add(fellBackToGh2
+                    ? "1. Resolved Grasshopper 2 execution mode (fallback from GH1)"
+                    : "1. Resolved Grasshopper execution mode");
                 ghMapped.Steps.Add(ghResp.IsSuccess
-                    ? $"2. Built/updated Grasshopper definition ({ghResp.NodeCount} node(s))"
-                    : $"2. Grasshopper execution returned errors: {ghResp.StatusLine}");
+                    ? $"2. Built/updated {(fellBackToGh2 ? "Grasshopper 2" : "Grasshopper")} definition ({ghResp.NodeCount} node(s))"
+                    : $"2. {(fellBackToGh2 ? "Grasshopper 2" : "Grasshopper")} execution returned errors: {ghResp.StatusLine}");
                 return ghMapped;
             }
             catch (OperationCanceledException)
@@ -259,6 +284,32 @@ namespace GhCopilot.Rhino.Host
             }
         }
 
+        private static Task<CopilotGenerationResponse> InvokeGhBridgeAsync(
+            IGrasshopperHostBridge bridge,
+            HeadlessPromptRequest request,
+            CancellationToken cancellationToken)
+        {
+            if (bridge is IHeadlessChatBridge headlessGh)
+            {
+                return headlessGh.SendHeadlessChatAsync(
+                    request.Prompt,
+                    request.SkipPlanFirst,
+                    request.CaptureViewport,
+                    cancellationToken);
+            }
+
+            if (bridge is IChatHostBridge chatGh)
+            {
+                return chatGh.SendChatAsync(
+                    request.Prompt,
+                    ChatAction.Message,
+                    useRhinoSelection: false,
+                    cancellationToken);
+            }
+
+            return bridge.RunPromptAsync(request.Prompt, cancellationToken);
+        }
+
         private static CopilotWorkMode ResolveRequestedMode(string? requestedMode, string prompt)
         {
             string normalized = (requestedMode ?? string.Empty).Trim().ToLowerInvariant();
@@ -267,13 +318,78 @@ namespace GhCopilot.Rhino.Host
                 return CopilotWorkMode.RhinoDirect;
             }
 
-            if (normalized == "grasshopper" || normalized == "gh")
+            if (normalized == "grasshopper2" || normalized == "gh2" || normalized == "ghz")
+            {
+                return CopilotWorkMode.Grasshopper2;
+            }
+
+            if (normalized == "grasshopper" || normalized == "gh" || normalized == "gh1")
             {
                 return CopilotWorkMode.Grasshopper;
             }
 
-            bool isGhOpen = CopilotHostRegistry.GrasshopperBridge != null;
-            return RhinoPromptBuilder.ResolveEffectiveMode(CopilotWorkMode.Auto, prompt, isGhOpen, useRhinoSelection: false);
+            if (!string.IsNullOrWhiteSpace(prompt) &&
+                (prompt.IndexOf("grasshopper 2", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 prompt.IndexOf(".ghz", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 System.Text.RegularExpressions.Regex.IsMatch(prompt, @"\bgh2\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
+            {
+                return CopilotWorkMode.Grasshopper2;
+            }
+
+            bool isGh1Open = CopilotHostRegistry.GrasshopperBridge?.IsCanvasCreated == true;
+            bool isGh2Open = CopilotHostRegistry.Grasshopper2Bridge?.IsCanvasCreated == true;
+            CopilotWorkMode autoMode = RhinoPromptBuilder.ResolveEffectiveMode(
+                CopilotWorkMode.Auto,
+                prompt,
+                isGh1Open || isGh2Open,
+                useRhinoSelection: false);
+
+            if (autoMode == CopilotWorkMode.Grasshopper && isGh2Open && !isGh1Open)
+            {
+                return CopilotWorkMode.Grasshopper2;
+            }
+
+            return autoMode;
+        }
+
+        private static async Task<IGrasshopperHostBridge?> EnsureGrasshopper2LoadedAsync(CancellationToken cancellationToken)
+        {
+            if (CopilotHostRegistry.Grasshopper2Bridge != null)
+            {
+                return CopilotHostRegistry.Grasshopper2Bridge;
+            }
+
+            try
+            {
+                RhinoApp.InvokeOnUiThread((Action)(() =>
+                {
+                    try
+                    {
+                        RhinoApp.RunScript("_-G2 _Enter", false);
+                    }
+                    catch (Exception)
+                    {
+                        // Ignore headless command errors.
+                    }
+                }));
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+
+            for (int i = 0; i < 20; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (CopilotHostRegistry.Grasshopper2Bridge != null)
+                {
+                    return CopilotHostRegistry.Grasshopper2Bridge;
+                }
+
+                await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+            }
+
+            return CopilotHostRegistry.Grasshopper2Bridge;
         }
 
         private static async Task<IGrasshopperHostBridge?> EnsureGrasshopperLoadedAsync(CancellationToken cancellationToken)

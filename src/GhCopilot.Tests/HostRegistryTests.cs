@@ -147,6 +147,39 @@ namespace GhCopilot.Tests
             }
         }
 
+        [Fact]
+        public void RegisterGrasshopper2Bridge_StoresBridgeRaisesEventAndPopulatesDiagnosticReport()
+        {
+            CopilotHostRegistry.ResetForTests();
+            int raised = 0;
+            EventHandler handler = (_, _) => raised++;
+            CopilotHostRegistry.Grasshopper2BridgeRegistered += handler;
+            try
+            {
+                Assert.Null(CopilotHostRegistry.Grasshopper2Bridge);
+                string emptyReport = CopilotHostRegistry.GetDiagnosticReport();
+                Assert.Contains("Grasshopper 2 bridge: Not registered", emptyReport);
+
+                var fake = new FakeGrasshopperBridge(true, 88, "GH2 ready in Rhino 9");
+                CopilotHostRegistry.RegisterGrasshopper2Bridge(fake);
+
+                Assert.Equal(1, raised);
+                Assert.Same(fake, CopilotHostRegistry.Grasshopper2Bridge);
+                Assert.Null(CopilotHostRegistry.GrasshopperBridge);
+
+                string report = CopilotHostRegistry.GetDiagnosticReport();
+                Assert.Contains("Grasshopper 2 bridge: Registered", report);
+                Assert.Contains("GH2 Canvas created: True", report);
+                Assert.Contains("GH2 Loaded proxies: 88", report);
+                Assert.Contains("GH2 Summary: GH2 ready in Rhino 9", report);
+            }
+            finally
+            {
+                CopilotHostRegistry.Grasshopper2BridgeRegistered -= handler;
+                CopilotHostRegistry.ResetForTests();
+            }
+        }
+
         private sealed class FakeRhinoBridge : IRhinoHostBridge
         {
             private readonly string _summary;

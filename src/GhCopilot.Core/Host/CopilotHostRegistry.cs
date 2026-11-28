@@ -12,6 +12,7 @@ namespace GhCopilot.Core.Host
     {
         private static readonly object SyncLock = new object();
         private static IGrasshopperHostBridge? _grasshopperBridge;
+        private static IGrasshopperHostBridge? _grasshopper2Bridge;
         private static IRhinoHostBridge? _rhinoBridge;
 
         /// <summary>
@@ -24,6 +25,11 @@ namespace GhCopilot.Core.Host
         /// Raised after the Grasshopper host bridge registers during PriorityLoad.
         /// </summary>
         public static event EventHandler? GrasshopperBridgeRegistered;
+
+        /// <summary>
+        /// Raised after the Grasshopper 2 host bridge registers during plugin OnLoaded.
+        /// </summary>
+        public static event EventHandler? Grasshopper2BridgeRegistered;
 
         /// <summary>
         /// Raised after the Rhino direct host bridge registers.
@@ -40,6 +46,20 @@ namespace GhCopilot.Core.Host
                 lock (SyncLock)
                 {
                     return _grasshopperBridge;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Gets the registered Grasshopper 2 host bridge, or null if Grasshopper 2 has not loaded yet.
+        /// </summary>
+        public static IGrasshopperHostBridge? Grasshopper2Bridge
+        {
+            get
+            {
+                lock (SyncLock)
+                {
+                    return _grasshopper2Bridge;
                 }
             }
         }
@@ -77,6 +97,24 @@ namespace GhCopilot.Core.Host
         }
 
         /// <summary>
+        /// Registers the Grasshopper 2 host bridge instance created during GH2 plugin load.
+        /// </summary>
+        public static void RegisterGrasshopper2Bridge(IGrasshopperHostBridge bridge)
+        {
+            if (bridge is null)
+            {
+                throw new ArgumentNullException(nameof(bridge));
+            }
+
+            lock (SyncLock)
+            {
+                _grasshopper2Bridge = bridge;
+            }
+
+            Grasshopper2BridgeRegistered?.Invoke(null, EventArgs.Empty);
+        }
+
+        /// <summary>
         /// Registers the direct Rhino host bridge instance created during plug-in initialization.
         /// </summary>
         public static void RegisterRhinoBridge(IRhinoHostBridge bridge)
@@ -99,6 +137,7 @@ namespace GhCopilot.Core.Host
             lock (SyncLock)
             {
                 _grasshopperBridge = null;
+                _grasshopper2Bridge = null;
                 _rhinoBridge = null;
             }
             SharedSession.Clear();
@@ -110,6 +149,7 @@ namespace GhCopilot.Core.Host
         public static string GetDiagnosticReport()
         {
             IGrasshopperHostBridge? bridge = GrasshopperBridge;
+            IGrasshopperHostBridge? bridge2 = Grasshopper2Bridge;
             IRhinoHostBridge? rhinoBridge = RhinoBridge;
             var sb = new StringBuilder();
             sb.AppendLine($"{PluginConstants.ProductName} v{PluginConstants.Version}");
@@ -136,6 +176,18 @@ namespace GhCopilot.Core.Host
                 sb.AppendLine($"Canvas created: {bridge.IsCanvasCreated}");
                 sb.AppendLine($"Loaded proxies: {bridge.LoadedProxyCount}");
                 sb.AppendLine($"Summary: {bridge.GetRuntimeStatusSummary()}");
+            }
+
+            if (bridge2 is null)
+            {
+                sb.AppendLine("Grasshopper 2 bridge: Not registered (open Grasshopper 2 in Rhino 9 to initialize)");
+            }
+            else
+            {
+                sb.AppendLine("Grasshopper 2 bridge: Registered");
+                sb.AppendLine($"GH2 Canvas created: {bridge2.IsCanvasCreated}");
+                sb.AppendLine($"GH2 Loaded proxies: {bridge2.LoadedProxyCount}");
+                sb.AppendLine($"GH2 Summary: {bridge2.GetRuntimeStatusSummary()}");
             }
 
             return sb.ToString().TrimEnd();

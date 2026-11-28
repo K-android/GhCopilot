@@ -1,6 +1,6 @@
 # GH Copilot
 
-A standalone hybrid **Rhino 8 + Grasshopper + Rhino.Inside.Revit** AI copilot (`.rhp` + `.gha` + `.Core`) with BYOK multi-provider support (**Google Gemini**, **Anthropic Claude**, and **OpenAI**), **Direct Rhino 8 3D Mode** (no Grasshopper required), a **WhatsApp-style Plan-First chat UI**, **live multimodal Rhino viewport vision**, **component-first Grasshopper & third-party plugin wiring** (up to 200 nodes), and first-class **Rhino.Inside.Revit** support.
+A standalone hybrid **Rhino 8 / 9 + Grasshopper 1 & 2 + Rhino.Inside.Revit** AI copilot (`.rhp` + `.gha` + `Copilot.Core`) with BYOK multi-provider support (**Google Gemini**, **Anthropic Claude**, and **OpenAI**), **Direct Rhino 3D Mode** (no Grasshopper required), a **WhatsApp-style Plan-First chat UI**, **live multimodal Rhino viewport vision**, **component-first Grasshopper 1/2 & third-party plugin wiring** (up to 200 nodes), and first-class **Rhino.Inside.Revit** support.
 
 ---
 
@@ -49,8 +49,9 @@ See [docs/INSTALL.md](docs/INSTALL.md) and [docs/CHAT.md](docs/CHAT.md) for full
 ## Solution Architecture
 
 - `src/GhCopilot.Core/` (`Copilot.Core.csproj` → `Copilot.Core.dll`, targeting `net8.0;net7.0;net48`, shared by both **GH Copilot** and **BIM Command Center**): Zero Rhino/Grasshopper dependencies — `IndexStore`, `Retriever` (BM25 + plugin/Revit/company boosting), `CompanyLibraryScanner`, `GraphSpec`, `GraphPatch`, `TypeCompat`, `GraphValidator`, `SchemaBuilder`, `PromptBuilder`, `ChatPromptBuilder`, `RhinoActionPlan`, `RhinoPromptBuilder`, `IActionPlan`, `HeadlessProtocol`, `LlmClient` (multimodal Gemini/Claude/OpenAI with token/duration tracking), `RepairLoop`, `SecretStore` (DPAPI), `SharedCopilotPaths`, `AppSettings`, `PayloadAuditLogger`.
-- `src/GhCopilot.Rhino/` (`net48;net7.0-windows` → `.rhp`): Native Rhino 8 `PlugIn` (`LoadTime.AtStartup`), `GhCopilot` command, `GhCopilotHeadlessCommand`, `HeadlessBridgeServer`, `RhinoHostBridge`, `RhinoActionExecutor`, and dockable `CopilotDockPanel`.
-- `src/GhCopilot.Gh/` (`net48;net7.0-windows` → `.gha`): `GH_AssemblyInfo`, `GH_AssemblyPriority`, `ProxyScanner`, `ParamHydrator`, `UserObjectFolderLoader`, `GrasshopperHostBridge`, `ChatTurnTransaction`, `CanvasSpawner`, `WireConnector`, `GroupPreview`, `CanvasSerializer`, `RhinoViewportInspector`, `PythonScriptSpawner`, and `Eto.Forms` UI (`CopilotPanel`, `PromptTab`, `WhatsAppChatControl`, `SettingsTab`, `PreviewBar`).
+- `src/GhCopilot.Rhino/` (`net48;net7.0-windows;net8.0-windows` → `.rhp`, Rhino 7/8/9): Native Rhino `PlugIn` (`LoadTime.AtStartup`), `GhCopilot` command, `GhCopilotHeadlessCommand`, `HeadlessBridgeServer` (routing Rhino Direct, GH1, and GH2), `RhinoHostBridge`, `RhinoActionExecutor`, and dockable `CopilotDockPanel`.
+- `src/GhCopilot.Gh/` (`net48;net7.0-windows;net8.0-windows` → `.gha`): Grasshopper 1 adapter (`GH_AssemblyInfo`, `GH_AssemblyPriority`, `ProxyScanner`, `ParamHydrator`, `UserObjectFolderLoader`, `GrasshopperHostBridge`, `ChatTurnTransaction`, `CanvasSpawner`, `WireConnector`, `GroupPreview`, `CanvasSerializer`, `RhinoViewportInspector`, `PythonScriptSpawner`, and `Eto.Forms` UI).
+- `src/GhCopilot.Gh2/` (`net8.0-windows` → `.rhp` for Rhino 9 / .NET 10): Native Grasshopper 2 adapter (`Gh2CopilotPlugin`, `Gh2ProxyScanner`, `Gh2CanvasSerializer`, `Gh2CanvasSpawner`, `Grasshopper2HostBridge`) consuming `Grasshopper2.dll` (`9.0.x`) and shared `Copilot.Core`.
 - `src/GhCopilot.Tests/` (`xunit`): Automated unit tests (`dotnet test`, 224 passing tests).
 - `tools/`: `deploy.ps1`, `build-yak.ps1`, `build-installer.ps1`, `UiSmokeTest/`, and `Installer/`.
 - `docs/`: [CHAT.md](docs/CHAT.md), [INSTALL.md](docs/INSTALL.md), [EVALS.md](docs/EVALS.md), and [OPEN_QUESTIONS.md](docs/OPEN_QUESTIONS.md).
