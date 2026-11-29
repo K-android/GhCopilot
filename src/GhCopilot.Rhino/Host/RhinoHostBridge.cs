@@ -703,7 +703,7 @@ namespace GhCopilot.Rhino.Host
             bool anyExecutionAttempted = false;
             RhinoExecutionResult? lastExecResult = null;
 
-            const int MaxTurns = 6;
+            const int MaxTurns = 10;
             for (int turn = 1; turn <= MaxTurns; turn++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -774,6 +774,17 @@ namespace GhCopilot.Rhino.Host
                     if (string.Equals(toolName, RhinoToolSchemaFactory.ToolFinishWithResponse, StringComparison.OrdinalIgnoreCase))
                     {
                         finishedSummary = ReadSummaryField(call.ArgumentsJson, turnResult.Text);
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(new { ok = true }),
+                            IsError = false
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolAskUserOptions, StringComparison.OrdinalIgnoreCase))
+                    {
+                        finishedSummary = FormatUserOptionsAsMarkdown(call.ArgumentsJson, turnResult.Text);
                         toolResults.Add(new LlmToolResult
                         {
                             CallId = call.Id,
@@ -1024,9 +1035,47 @@ namespace GhCopilot.Rhino.Host
             return baseDoc + "\n\nNATIVE TOOL CALLING WORKFLOW:\n" +
                 "- Use 'inspect_rhino_scene' first if you need fresh object/layer/unit details or invalid geometry status.\n" +
                 "- Use 'execute_rhino_ops' to create/modify geometry, transforms, layers, or views in the active Rhino document. " +
-                "Each call runs automatic Rhino geometry verification; if it returns rolledBack=true or verification.passed=false, fix the parameters and retry." +
+                "Each call runs automatic Rhino geometry verification; if it returns rolledBack=true or verification.passed=false, fix the parameters and retry — or if truly infeasible, call 'ask_user_options' with exact diagnosis and 2-4 numbered choices." +
                 mcpHint + "\n" +
-                "- When done, call 'finish_with_response' with a concise summary for the user (or reply with plain text and no tool calls).";
+                "- Never stop mid-task expecting the user to say 'continue'. Complete all verified modeling steps, then call 'finish_with_response' with a concise summary (or 'ask_user_options' if a user choice is needed).";
+        }
+
+        private static string FormatUserOptionsAsMarkdown(string argsJson, string fallbackText)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(argsJson))
+                {
+                    using JsonDocument doc = JsonDocument.Parse(argsJson);
+                    JsonElement root = doc.RootElement;
+                    string summary = root.TryGetProperty("summary", out JsonElement sEl) ? (sEl.GetString() ?? "Decision Needed") : "Decision Needed";
+                    string diag = root.TryGetProperty("diagnosis", out JsonElement dEl) ? (dEl.GetString() ?? "") : "";
+                    string question = root.TryGetProperty("question", out JsonElement qEl) ? (qEl.GetString() ?? "Which option would you like to run?") : "Which option would you like to run?";
+                    var sb = new System.Text.StringBuilder();
+                    sb.AppendLine($"**{summary}**");
+                    if (!string.IsNullOrWhiteSpace(diag)) sb.AppendLine($"\nDiagnosis: {diag}");
+                    sb.AppendLine($"\n{question}");
+                    if (root.TryGetProperty("options", out JsonElement opts) && opts.ValueKind == JsonValueKind.Array)
+                    {
+                        int n = 1;
+                        foreach (JsonElement opt in opts.EnumerateArray())
+                        {
+                            string id = opt.TryGetProperty("id", out JsonElement idEl) ? (idEl.GetString() ?? n.ToString()) : n.ToString();
+                            string label = opt.TryGetProperty("label", out JsonElement lEl) ? (lEl.GetString() ?? "") : "";
+                            string desc = opt.TryGetProperty("description", out JsonElement descEl) ? (descEl.GetString() ?? "") : "";
+                            if (!string.IsNullOrWhiteSpace(label))
+                            {
+                                sb.AppendLine($"- **{id}. {label}** — {desc}");
+                                n++;
+                            }
+                        }
+                    }
+                    sb.AppendLine("- **Other** — Reply with your own instruction.");
+                    return sb.ToString().Trim();
+                }
+            }
+            catch { }
+            return string.IsNullOrWhiteSpace(fallbackText) ? "Please choose an option to continue." : fallbackText;
         }
 
         private static string ReadSummaryField(string argsJson, string fallbackText)

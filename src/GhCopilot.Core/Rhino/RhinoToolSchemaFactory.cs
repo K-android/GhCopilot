@@ -101,6 +101,7 @@ namespace GhCopilot.Core.Rhino
         public const string ToolExecuteRhinoOps = "execute_rhino_ops";
         public const string ToolInspectRhinoScene = "inspect_rhino_scene";
         public const string ToolFinishWithResponse = "finish_with_response";
+        public const string ToolAskUserOptions = "ask_user_options";
 
         private static readonly JsonSerializerOptions ParseOptions = new JsonSerializerOptions
         {
@@ -150,6 +151,40 @@ namespace GhCopilot.Core.Rhino
                             }
                         },
                         required = new[] { "summary" }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolAskUserOptions,
+                    Description = "Pause and present 2-5 clickable numbered choices (1, 2, 3...) plus an 'Other' option when a Rhino modeling task is not feasible as stated or requires a geometric decision.",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            summary = new { type = "string", description = "Short headline." },
+                            diagnosis = new { type = "string", description = "Factual geometric diagnosis (measured topology/limits)." },
+                            feasibility = new { type = "string", @enum = new[] { "needs_decision", "not_possible_natively", "partial_only" } },
+                            question = new { type = "string", description = "Question asking how the user wants to proceed." },
+                            options = new
+                            {
+                                type = "array",
+                                items = new
+                                {
+                                    type = "object",
+                                    properties = new
+                                    {
+                                        id = new { type = "string" },
+                                        label = new { type = "string" },
+                                        description = new { type = "string" },
+                                        recommended = new { type = "boolean" }
+                                    },
+                                    required = new[] { "id", "label", "description" }
+                                }
+                            },
+                            allowCustomAnswer = new { type = "boolean" }
+                        },
+                        required = new[] { "summary", "diagnosis", "feasibility", "question", "options" }
                     })
                 }
             };
