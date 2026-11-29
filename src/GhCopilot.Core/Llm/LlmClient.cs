@@ -603,10 +603,22 @@ namespace GhCopilot.Core.Llm
                         }
                         else
                         {
+                            var userParts = new List<object> { new { text = msg.Text ?? string.Empty } };
+                            if (!string.IsNullOrWhiteSpace(msg.ImageBase64))
+                            {
+                                userParts.Add(new
+                                {
+                                    inlineData = new
+                                    {
+                                        mimeType = string.IsNullOrWhiteSpace(msg.ImageMimeType) ? "image/png" : msg.ImageMimeType!,
+                                        data = msg.ImageBase64!
+                                    }
+                                });
+                            }
                             contentsList.Add(new
                             {
                                 role = "user",
-                                parts = new[] { new { text = msg.Text ?? string.Empty } }
+                                parts = userParts
                             });
                         }
                     }
@@ -792,7 +804,28 @@ namespace GhCopilot.Core.Llm
                         }
                         else
                         {
-                            msgList.Add(new { role = "user", content = msg.Text ?? string.Empty });
+                            if (!string.IsNullOrWhiteSpace(msg.ImageBase64))
+                            {
+                                var blocks = new object[]
+                                {
+                                    new
+                                    {
+                                        type = "image",
+                                        source = new
+                                        {
+                                            type = "base64",
+                                            media_type = string.IsNullOrWhiteSpace(msg.ImageMimeType) ? "image/png" : msg.ImageMimeType!,
+                                            data = msg.ImageBase64!
+                                        }
+                                    },
+                                    new { type = "text", text = msg.Text ?? string.Empty }
+                                };
+                                msgList.Add(new { role = "user", content = blocks });
+                            }
+                            else
+                            {
+                                msgList.Add(new { role = "user", content = msg.Text ?? string.Empty });
+                            }
                         }
                     }
                 }
@@ -947,7 +980,20 @@ namespace GhCopilot.Core.Llm
                         }
                         else
                         {
-                            msgList.Add(new { role = "user", content = (object)(msg.Text ?? string.Empty) });
+                            if (!string.IsNullOrWhiteSpace(msg.ImageBase64))
+                            {
+                                string mime = string.IsNullOrWhiteSpace(msg.ImageMimeType) ? "image/png" : msg.ImageMimeType!;
+                                var contentArr = new object[]
+                                {
+                                    new { type = "text", text = msg.Text ?? string.Empty },
+                                    new { type = "image_url", image_url = new { url = $"data:{mime};base64,{msg.ImageBase64}" } }
+                                };
+                                msgList.Add(new { role = "user", content = (object)contentArr });
+                            }
+                            else
+                            {
+                                msgList.Add(new { role = "user", content = (object)(msg.Text ?? string.Empty) });
+                            }
                         }
                     }
                 }

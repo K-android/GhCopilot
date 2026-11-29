@@ -30,6 +30,8 @@ namespace GhCopilot.Core.Llm
     {
         public string Role { get; set; } = "user"; // "user" | "assistant" | "tool"
         public string Text { get; set; } = string.Empty;
+        public string? ImageBase64 { get; set; }
+        public string? ImageMimeType { get; set; }
         public List<LlmToolCall> ToolCalls { get; set; } = new List<LlmToolCall>();
         public List<LlmToolResult> ToolResults { get; set; } = new List<LlmToolResult>();
         public string? RawProviderPartsJson { get; set; }

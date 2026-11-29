@@ -232,16 +232,24 @@ namespace GhCopilot.Rhino.Host
                         "1. Resolved Rhino Direct execution mode"
                     };
 
-                    CopilotGenerationResponse resp = rhinoBridge is IHeadlessChatBridge headlessRhino
-                        ? await headlessRhino.SendHeadlessChatAsync(
+                    CopilotGenerationResponse resp = rhinoBridge is RhinoHostBridge directRhinoBridge && !string.IsNullOrWhiteSpace(request.ImageBase64)
+                        ? await directRhinoBridge.SendHeadlessChatWithImageAsync(
                             request.Prompt,
                             request.SkipPlanFirst,
                             request.CaptureViewport,
+                            request.ImageBase64,
+                            request.ImageMimeType,
                             timeoutCts.Token).ConfigureAwait(false)
-                        : await rhinoBridge.SendRhinoChatAsync(
-                            request.Prompt,
-                            explainOnly: false,
-                            timeoutCts.Token).ConfigureAwait(false);
+                        : rhinoBridge is IHeadlessChatBridge headlessRhino
+                            ? await headlessRhino.SendHeadlessChatAsync(
+                                request.Prompt,
+                                request.SkipPlanFirst,
+                                request.CaptureViewport,
+                                timeoutCts.Token).ConfigureAwait(false)
+                            : await rhinoBridge.SendRhinoChatAsync(
+                                request.Prompt,
+                                explainOnly: false,
+                                timeoutCts.Token).ConfigureAwait(false);
 
                     steps.Add(resp.IsSuccess
                         ? $"2. Executed Rhino actions ({resp.NodeCount} object(s))"

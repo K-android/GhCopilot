@@ -217,6 +217,26 @@ namespace GhCopilot.Rhino.Host
                 explainOnly: false,
                 skipPlanFirstOverride: skipPlanFirst,
                 captureViewportOverride: captureViewport,
+                attachedImageBase64: null,
+                attachedImageMimeType: null,
+                cancellationToken);
+        }
+
+        public Task<CopilotGenerationResponse> SendHeadlessChatWithImageAsync(
+            string prompt,
+            bool skipPlanFirst,
+            bool captureViewport,
+            string? imageBase64,
+            string? imageMimeType,
+            CancellationToken cancellationToken = default)
+        {
+            return SendRhinoChatCoreAsync(
+                prompt,
+                explainOnly: false,
+                skipPlanFirstOverride: skipPlanFirst,
+                captureViewportOverride: captureViewport,
+                attachedImageBase64: imageBase64,
+                attachedImageMimeType: imageMimeType,
                 cancellationToken);
         }
 
@@ -230,6 +250,8 @@ namespace GhCopilot.Rhino.Host
                 explainOnly,
                 skipPlanFirstOverride: false,
                 captureViewportOverride: null,
+                attachedImageBase64: null,
+                attachedImageMimeType: null,
                 cancellationToken);
         }
 
@@ -245,6 +267,8 @@ namespace GhCopilot.Rhino.Host
                 explainOnly,
                 skipPlanFirstOverride,
                 captureViewportOverride,
+                attachedImageBase64: null,
+                attachedImageMimeType: null,
                 cancellationToken);
         }
 
@@ -253,6 +277,8 @@ namespace GhCopilot.Rhino.Host
             bool explainOnly,
             bool skipPlanFirstOverride,
             bool? captureViewportOverride,
+            string? attachedImageBase64,
+            string? attachedImageMimeType,
             CancellationToken cancellationToken)
         {
             string trimmed = (prompt ?? string.Empty).Trim();
@@ -467,6 +493,13 @@ namespace GhCopilot.Rhino.Host
 
                 string effectiveUser = ChatPromptBuilder.BuildEffectiveExecutionPrompt(trimmed, Session);
 
+                string? effectiveImageBase64 = !string.IsNullOrWhiteSpace(attachedImageBase64)
+                    ? attachedImageBase64
+                    : (captureBeforeImage ? snapshot.ViewportImageBase64Png : null);
+                string? effectiveImageMime = !string.IsNullOrWhiteSpace(attachedImageBase64)
+                    ? (string.IsNullOrWhiteSpace(attachedImageMimeType) ? "image/png" : attachedImageMimeType)
+                    : (captureBeforeImage && !string.IsNullOrWhiteSpace(snapshot.ViewportImageBase64Png) ? "image/png" : null);
+
                 CopilotGenerationResponse? toolLoopResponse = await TryRunNativeToolLoopAsync(
                     apiKey!,
                     settings,
@@ -476,6 +509,8 @@ namespace GhCopilot.Rhino.Host
                     userText,
                     effectiveUser,
                     captureAfterImage,
+                    effectiveImageBase64,
+                    effectiveImageMime,
                     cancellationToken).ConfigureAwait(false);
                 if (toolLoopResponse != null)
                 {
@@ -518,7 +553,7 @@ namespace GhCopilot.Rhino.Host
                         cancellationToken,
                         settings.Provider,
                         endpoint,
-                        attempt == 0 && captureBeforeImage ? snapshot.ViewportImageBase64Png : null).ConfigureAwait(false);
+                        attempt == 0 ? effectiveImageBase64 : null).ConfigureAwait(false);
 
                     lastRaw = callResult.Text;
                     actualPromptTokens += callResult.Usage.PromptTokens;
@@ -662,6 +697,8 @@ namespace GhCopilot.Rhino.Host
             string userText,
             string effectiveUser,
             bool captureAfterImage,
+            string? attachedImageBase64,
+            string? attachedImageMimeType,
             CancellationToken cancellationToken)
         {
             List<LlmToolDeclaration> nativeTools = RhinoToolSchemaFactory.BuildToolDeclarations();
@@ -685,7 +722,9 @@ namespace GhCopilot.Rhino.Host
                 new LlmToolTurnMessage
                 {
                     Role = "user",
-                    Text = initialPayload
+                    Text = initialPayload,
+                    ImageBase64 = attachedImageBase64,
+                    ImageMimeType = attachedImageMimeType
                 }
             };
 

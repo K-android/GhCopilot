@@ -25,6 +25,12 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("timeoutSeconds")]
         public int TimeoutSeconds { get; set; } = AppSettings.DefaultRequestTimeoutSeconds;
+
+        [JsonPropertyName("imageBase64")]
+        public string? ImageBase64 { get; set; }
+
+        [JsonPropertyName("imageMimeType")]
+        public string? ImageMimeType { get; set; }
     }
 
     public sealed class HeadlessPromptResponse

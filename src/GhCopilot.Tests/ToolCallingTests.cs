@@ -183,5 +183,43 @@ namespace GhCopilot.Tests
                 Assert.Equal("create_walls", resO.ToolCalls[0].Name);
             }
         }
+
+        [Fact]
+        public async Task GenerateToolTurnAsync_Gemini_IncludesInlineImageDataWhenAttached()
+        {
+            var handler = new CapturingHandler((req, body) =>
+            {
+                Assert.Contains("inlineData", body);
+                Assert.Contains("image/png", body);
+                Assert.Contains("QUJD", body);
+                return CapturingHandler.OkJson(@"{
+                  ""candidates"": [{
+                    ""content"": { ""parts"": [{ ""text"": ""Inspected attached Rhino screenshot."" }] }
+                  }],
+                  ""usageMetadata"": { ""promptTokenCount"": 50, ""candidatesTokenCount"": 12 }
+                }");
+            });
+
+            using var http = new HttpClient(handler);
+            using var client = new LlmClient(http);
+            var res = await client.GenerateToolTurnAsync(
+                "gem-key",
+                "gemini-2.5-flash",
+                "sys",
+                new[]
+                {
+                    new LlmToolTurnMessage
+                    {
+                        Role = "user",
+                        Text = "Trim walls protruding past roof",
+                        ImageBase64 = "QUJD",
+                        ImageMimeType = "image/png"
+                    }
+                },
+                new[] { new LlmToolDeclaration { Name = "inspect_rhino_scene", Description = "Inspect" } },
+                provider: "Gemini");
+
+            Assert.Equal("Inspected attached Rhino screenshot.", res.Text);
+        }
     }
 }
