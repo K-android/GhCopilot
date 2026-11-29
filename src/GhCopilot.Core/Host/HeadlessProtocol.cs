@@ -79,6 +79,15 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("userChoiceJson")]
         public string? UserChoiceJson { get; set; }
+
+        [JsonPropertyName("viewportImageBase64Png")]
+        public string? ViewportImageBase64Png { get; set; }
+
+        [JsonPropertyName("hasDiffPreview")]
+        public bool HasDiffPreview { get; set; }
+
+        [JsonPropertyName("diffPreviewSummary")]
+        public string DiffPreviewSummary { get; set; } = string.Empty;
     }
 
     public sealed class HeadlessEndpointInfo

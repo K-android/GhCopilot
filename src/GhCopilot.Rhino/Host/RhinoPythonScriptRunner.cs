@@ -23,6 +23,8 @@ namespace GhCopilot.Rhino.Host
         public int OpenBrepCount { get; set; }
         public List<Guid> CreatedIds { get; set; } = new List<Guid>();
         public uint UndoRecordSerial { get; set; }
+        public List<GeometryBase> AddedPreviewGeometry { get; } = new List<GeometryBase>();
+        public List<GeometryBase> RemovedPreviewGeometry { get; } = new List<GeometryBase>();
     }
 
     /// <summary>
@@ -76,14 +78,20 @@ namespace GhCopilot.Rhino.Host
                 return result;
             }
 
-            // Snapshot existing object IDs and runtime serial numbers before execution.
+            // Snapshot existing object IDs, runtime serial numbers, and lightweight geometry clones (capped at 40) for diff preview.
             var beforeObjects = new Dictionary<Guid, uint>();
+            var beforeGeomSnapshots = new Dictionary<Guid, GeometryBase>();
             int beforeInvalidCount = 0;
             foreach (RhinoObject obj in doc.Objects)
             {
                 if (obj == null || obj.IsDeleted) continue;
                 beforeObjects[obj.Id] = obj.RuntimeSerialNumber;
                 if (obj.Geometry != null && !obj.Geometry.IsValid) beforeInvalidCount++;
+                if (beforeGeomSnapshots.Count < 40 && obj.Geometry != null && obj.Geometry.IsValid && !obj.IsHidden)
+                {
+                    GeometryBase? dup = obj.Geometry.Duplicate();
+                    if (dup != null) beforeGeomSnapshots[obj.Id] = dup;
+                }
             }
 
             var stdout = new StringBuilder();
@@ -147,10 +155,25 @@ namespace GhCopilot.Rhino.Host
                     {
                         result.CreatedCount++;
                         result.CreatedIds.Add(obj.Id);
+                        if (result.AddedPreviewGeometry.Count < 40 && obj.Geometry != null && obj.Geometry.IsValid)
+                        {
+                            GeometryBase? dup = obj.Geometry.Duplicate();
+                            if (dup != null) result.AddedPreviewGeometry.Add(dup);
+                        }
                     }
                     else if (prevSerial != obj.RuntimeSerialNumber)
                     {
                         result.ModifiedCount++;
+                        if (result.AddedPreviewGeometry.Count < 40 && obj.Geometry != null && obj.Geometry.IsValid)
+                        {
+                            GeometryBase? dup = obj.Geometry.Duplicate();
+                            if (dup != null) result.AddedPreviewGeometry.Add(dup);
+                        }
+                        if (result.RemovedPreviewGeometry.Count < 40 && beforeGeomSnapshots.TryGetValue(obj.Id, out GeometryBase? oldGeom))
+                        {
+                            result.RemovedPreviewGeometry.Add(oldGeom);
+                            beforeGeomSnapshots.Remove(obj.Id);
+                        }
                     }
                 }
 
@@ -159,8 +182,19 @@ namespace GhCopilot.Rhino.Host
                     if (!afterObjects.ContainsKey(prevId))
                     {
                         result.DeletedCount++;
+                        if (result.RemovedPreviewGeometry.Count < 40 && beforeGeomSnapshots.TryGetValue(prevId, out GeometryBase? deletedGeom))
+                        {
+                            result.RemovedPreviewGeometry.Add(deletedGeom);
+                            beforeGeomSnapshots.Remove(prevId);
+                        }
                     }
                 }
+
+                foreach (GeometryBase unused in beforeGeomSnapshots.Values)
+                {
+                    try { unused.Dispose(); } catch { }
+                }
+                beforeGeomSnapshots.Clear();
 
                 result.InvalidGeometryCount = afterInvalidCount;
                 result.OpenBrepCount = afterOpenBreps;
@@ -204,6 +238,14 @@ namespace GhCopilot.Rhino.Host
                 result.Stdout = stdout.ToString().Trim();
                 result.Error = ex.Message;
                 return result;
+            }
+            finally
+            {
+                foreach (GeometryBase unused in beforeGeomSnapshots.Values)
+                {
+                    try { unused.Dispose(); } catch { }
+                }
+                beforeGeomSnapshots.Clear();
             }
         }
     }

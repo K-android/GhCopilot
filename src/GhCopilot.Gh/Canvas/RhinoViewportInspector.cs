@@ -167,14 +167,65 @@ namespace GhCopilot.Gh.Canvas
             return snapshot;
         }
 
-        private static string? TryCaptureViewPngBase64(RhinoView activeView)
+        public static (string? Base64Png, string ViewName, string DisplayMode, string CameraSummary) CaptureViewportForVerification(
+            string? requestedViewName = null,
+            string? zoomTarget = null,
+            int maxWidth = 768)
+        {
+            try
+            {
+                RhinoDoc? doc = RhinoDoc.ActiveDoc;
+                if (doc == null) return (null, string.Empty, string.Empty, "No active document");
+
+                RhinoView? targetView = doc.Views?.ActiveView;
+                string reqView = (requestedViewName ?? string.Empty).Trim();
+                if (!string.IsNullOrEmpty(reqView) && !string.Equals(reqView, "active", StringComparison.OrdinalIgnoreCase))
+                {
+                    RhinoView? found = doc.Views?.Find(reqView, compareCase: false);
+                    if (found != null) targetView = found;
+                }
+
+                if (targetView == null) return (null, string.Empty, string.Empty, "No active viewport");
+
+                string zoomNorm = (zoomTarget ?? string.Empty).Trim().ToLowerInvariant();
+                if (zoomNorm == "extents")
+                {
+                    targetView.ActiveViewport.ZoomExtents();
+                    targetView.Redraw();
+                }
+                else if (zoomNorm == "selected")
+                {
+                    targetView.ActiveViewport.ZoomExtentsSelected();
+                    targetView.Redraw();
+                }
+
+                int cappedW = Math.Max(320, Math.Min(1280, maxWidth <= 0 ? 768 : maxWidth));
+                int cappedH = (int)Math.Round(cappedW * 0.66);
+
+                string? b64 = TryCaptureViewPngBase64(targetView, cappedW, cappedH);
+                RhinoViewport vp = targetView.ActiveViewport;
+                string vName = vp?.Name ?? "Viewport";
+                string mode = vp?.DisplayMode?.EnglishName ?? vp?.DisplayMode?.LocalName ?? "Default";
+                string cam = vp != null
+                    ? $"Camera={FormatPoint(vp.CameraLocation)}, Target={FormatPoint(vp.CameraTarget)}"
+                    : string.Empty;
+
+                return (b64, vName, mode, cam);
+            }
+            catch (Exception ex)
+            {
+                return (null, string.Empty, string.Empty, "Capture failed: " + ex.Message);
+            }
+        }
+
+        private static string? TryCaptureViewPngBase64(RhinoView activeView, int maxW = MaxCaptureWidth, int maxH = MaxCaptureHeight)
         {
             try
             {
                 Size rawSize = activeView.Size;
-                int srcW = rawSize.Width > 0 ? rawSize.Width : 480;
-                int srcH = rawSize.Height > 0 ? rawSize.Height : 300;
-                double scale = Math.Min((double)MaxCaptureWidth / srcW, (double)MaxCaptureHeight / srcH);
+                int srcW = rawSize.Width > 0 ? rawSize.Width : 640;
+                int srcH = rawSize.Height > 0 ? rawSize.Height : 420;
+                double scale = Math.Min((double)maxW / srcW, (double)maxH / srcH);
                 if (scale > 1.0) scale = 1.0;
 
                 int w = Math.Max(160, (int)Math.Round(srcW * scale));

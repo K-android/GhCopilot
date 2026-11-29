@@ -596,6 +596,21 @@ namespace GhCopilot.Core.Llm
                                     });
                                 }
                             }
+                            if (!string.IsNullOrWhiteSpace(msg.ImageBase64))
+                            {
+                                if (!string.IsNullOrWhiteSpace(msg.Text))
+                                {
+                                    parts.Add(new { text = msg.Text });
+                                }
+                                parts.Add(new
+                                {
+                                    inlineData = new
+                                    {
+                                        mimeType = string.IsNullOrWhiteSpace(msg.ImageMimeType) ? "image/png" : msg.ImageMimeType!,
+                                        data = msg.ImageBase64!
+                                    }
+                                });
+                            }
                             if (parts.Count > 0)
                             {
                                 contentsList.Add(new { role = "user", parts });
@@ -800,6 +815,23 @@ namespace GhCopilot.Core.Llm
                                     });
                                 }
                             }
+                            if (!string.IsNullOrWhiteSpace(msg.ImageBase64))
+                            {
+                                if (!string.IsNullOrWhiteSpace(msg.Text))
+                                {
+                                    blocks.Add(new { type = "text", text = msg.Text });
+                                }
+                                blocks.Add(new
+                                {
+                                    type = "image",
+                                    source = new
+                                    {
+                                        type = "base64",
+                                        media_type = string.IsNullOrWhiteSpace(msg.ImageMimeType) ? "image/png" : msg.ImageMimeType!,
+                                        data = msg.ImageBase64!
+                                    }
+                                });
+                            }
                             if (blocks.Count > 0) msgList.Add(new { role = "user", content = blocks });
                         }
                         else
@@ -976,6 +1008,16 @@ namespace GhCopilot.Core.Llm
                                         content = tr.ResultJson ?? "{}"
                                     });
                                 }
+                            }
+                            if (!string.IsNullOrWhiteSpace(msg.ImageBase64))
+                            {
+                                string mime = string.IsNullOrWhiteSpace(msg.ImageMimeType) ? "image/png" : msg.ImageMimeType!;
+                                var contentArr = new object[]
+                                {
+                                    new { type = "text", text = string.IsNullOrWhiteSpace(msg.Text) ? "Attached viewport render for visual verification." : msg.Text },
+                                    new { type = "image_url", image_url = new { url = $"data:{mime};base64,{msg.ImageBase64}" } }
+                                };
+                                msgList.Add(new { role = "user", content = (object)contentArr });
                             }
                         }
                         else

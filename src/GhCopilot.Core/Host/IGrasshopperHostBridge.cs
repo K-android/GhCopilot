@@ -27,6 +27,8 @@ namespace GhCopilot.Core.Host
         public string ViewportVerificationSummary { get; set; } = string.Empty;
         public bool IsPlanProposal { get; set; }
         public string? UserChoiceJson { get; set; }
+        public bool HasDiffPreview { get; set; }
+        public string DiffPreviewSummary { get; set; } = string.Empty;
     }
 
     /// <summary>

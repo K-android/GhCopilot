@@ -102,6 +102,8 @@ namespace GhCopilot.Core.Rhino
         public const string ToolInspectRhinoScene = "inspect_rhino_scene";
         public const string ToolInspectRhinoSelection = "inspect_rhino_selection";
         public const string ToolRunRhinoPython = "run_rhino_python";
+        public const string ToolCaptureRhinoViewport = "capture_rhino_viewport";
+        public const string ToolInspectBimSyncState = "inspect_bim_sync_state";
         public const string ToolFinishWithResponse = "finish_with_response";
         public const string ToolAskUserOptions = "ask_user_options";
 
@@ -189,6 +191,55 @@ namespace GhCopilot.Core.Rhino
                             }
                         },
                         required = new[] { "code" }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolCaptureRhinoViewport,
+                    Description = "Capture a live PNG render of the active Rhino viewport (or a named view such as Perspective/Top/Front/Right) and attach it directly to your visual context so you can visually verify geometry edits, check for protruding walls/overlaps, or inspect alignment before finishing.",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            viewName = new
+                            {
+                                type = "string",
+                                description = "Target viewport name ('active', 'Perspective', 'Top', 'Front', 'Right'). Defaults to 'active'."
+                            },
+                            zoomTarget = new
+                            {
+                                type = "string",
+                                description = "Optional camera framing before capture: 'none', 'selected', or 'extents' (default 'none')."
+                            },
+                            width = new
+                            {
+                                type = "integer",
+                                description = "Max image width in pixels (320..1280, default 768)."
+                            }
+                        }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolInspectBimSyncState,
+                    Description = "Inspect constraint-aware Rhino <-> Revit round-trip BIM sync metadata (BIM_SyncId, BIM_RevitElementId, BIM_Category, BIM_Level, BIM_Family, BIM_Type, BIM_GeometryHash) on selected or visible Rhino objects, detect which objects drifted since last sync, flag non-solid/untagged constraints, and optionally stamp a fresh sync baseline.",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            selectionOnly = new
+                            {
+                                type = "boolean",
+                                description = "If true, inspect only currently selected Rhino objects (default false inspects all visible BIM-tagged or top visible objects)."
+                            },
+                            stampBaseline = new
+                            {
+                                type = "boolean",
+                                description = "If true, assign missing BIM_SyncId and update BIM_GeometryHash UserText on inspected objects in a single undo record so future edits track diffs cleanly."
+                            }
+                        }
                     })
                 },
                 new LlmToolDeclaration

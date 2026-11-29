@@ -30,10 +30,34 @@ namespace GhCopilot.Rhino.Host
         private readonly LlmClient _llmClient = new LlmClient();
         private readonly RhinoActionExecutor _executor = new RhinoActionExecutor();
         private readonly ScopedMcpManager _mcpManager = new ScopedMcpManager();
+        private readonly RhinoDiffPreviewConduit _diffPreview = new RhinoDiffPreviewConduit();
 
         public ChatSession Session => CopilotHostRegistry.SharedSession;
 
-        public bool CanUndoLastTurn => _executor.CanUndoLastTurn;
+        public bool CanUndoLastTurn => _executor.CanUndoLastTurn || _diffPreview.HasActivePreview;
+        public bool HasActiveDiffPreview => _diffPreview.HasActivePreview;
+
+        public string AcceptDiffPreview()
+        {
+            string msg = "No active 3D diff preview.";
+            RhinoApp.InvokeOnUiThread((Action)(() =>
+            {
+                msg = _diffPreview.Accept(RhinoDoc.ActiveDoc);
+            }));
+            RhinoStateChanged?.Invoke(this, EventArgs.Empty);
+            return msg;
+        }
+
+        public string RejectDiffPreview()
+        {
+            string msg = "No active 3D diff preview.";
+            RhinoApp.InvokeOnUiThread((Action)(() =>
+            {
+                msg = _diffPreview.Reject(RhinoDoc.ActiveDoc);
+            }));
+            RhinoStateChanged?.Invoke(this, EventArgs.Empty);
+            return msg;
+        }
 
         public bool HasActiveDocument
         {
@@ -744,12 +768,22 @@ namespace GhCopilot.Rhino.Host
             int totalDeleted = 0;
             int totalAttempts = 0;
             int repairAttempts = 0;
+            int autoVisualChecksDone = 0;
             var allWarnings = new List<string>();
             var allNotes = new List<string>();
+            var addedPreviewGeoms = new List<global::Rhino.Geometry.GeometryBase>();
+            var removedPreviewGeoms = new List<global::Rhino.Geometry.GeometryBase>();
             string? finishedSummary = null;
             string? userChoiceJson = null;
             bool anyExecutionAttempted = false;
             RhinoExecutionResult? lastExecResult = null;
+
+            await InvokeOnUiAsync(() =>
+            {
+                _diffPreview.Clear();
+                RhinoDoc.ActiveDoc?.Views?.Redraw();
+                return true;
+            }).ConfigureAwait(false);
 
             const int MaxTurns = 12;
             for (int turn = 1; turn <= MaxTurns; turn++)
@@ -814,6 +848,9 @@ namespace GhCopilot.Rhino.Host
                 }
 
                 var toolResults = new List<LlmToolResult>();
+                string? turnCapturedImageBase64 = null;
+                string? turnImageCaption = null;
+                int turnMutatedCount = 0;
                 foreach (LlmToolCall call in turnResult.ToolCalls)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -948,6 +985,9 @@ namespace GhCopilot.Rhino.Host
                             totalCreated += pyRes.CreatedCount;
                             totalModified += pyRes.ModifiedCount;
                             totalDeleted += pyRes.DeletedCount;
+                            turnMutatedCount += pyRes.CreatedCount + pyRes.ModifiedCount + pyRes.DeletedCount;
+                            if (pyRes.AddedPreviewGeometry.Count > 0) addedPreviewGeoms.AddRange(pyRes.AddedPreviewGeometry);
+                            if (pyRes.RemovedPreviewGeometry.Count > 0) removedPreviewGeoms.AddRange(pyRes.RemovedPreviewGeometry);
                             if (!string.IsNullOrWhiteSpace(description))
                             {
                                 allNotes.Add($"{description} (created={pyRes.CreatedCount}, modified={pyRes.ModifiedCount}, deleted={pyRes.DeletedCount})");
@@ -976,6 +1016,82 @@ namespace GhCopilot.Rhino.Host
                                 openBrepCount = pyRes.OpenBrepCount
                             }),
                             IsError = !pyRes.Ok
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolCaptureRhinoViewport, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string? reqView = null;
+                        string? reqZoom = null;
+                        int reqWidth = 768;
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                            {
+                                using JsonDocument argsDoc = JsonDocument.Parse(call.ArgumentsJson);
+                                JsonElement root = argsDoc.RootElement;
+                                if (root.TryGetProperty("viewName", out JsonElement vEl) && vEl.ValueKind == JsonValueKind.String) reqView = vEl.GetString();
+                                if (root.TryGetProperty("zoomTarget", out JsonElement zEl) && zEl.ValueKind == JsonValueKind.String) reqZoom = zEl.GetString();
+                                if (root.TryGetProperty("width", out JsonElement wEl) && wEl.TryGetInt32(out int parsedW)) reqWidth = parsedW;
+                            }
+                        }
+                        catch { }
+
+                        ReportStage("👁️ Capturing live Rhino viewport for visual self-verification...");
+                        (string? imgB64, string vName, string dispMode, string camSum) = await InvokeOnUiAsync(() =>
+                            RhinoViewportInspector.CaptureViewportForVerification(reqView, reqZoom, reqWidth)).ConfigureAwait(false);
+
+                        bool gotImg = !string.IsNullOrWhiteSpace(imgB64);
+                        if (gotImg)
+                        {
+                            turnCapturedImageBase64 = imgB64;
+                            turnImageCaption = $"Live Rhino viewport render ({vName}, {dispMode}). Inspect visually to confirm geometry matches the user's intent.";
+                        }
+
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(new
+                            {
+                                ok = gotImg,
+                                viewName = vName,
+                                displayMode = dispMode,
+                                camera = camSum,
+                                imageAttached = gotImg
+                            }),
+                            IsError = !gotImg
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolInspectBimSyncState, StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool selOnly = false;
+                        bool stampBase = false;
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                            {
+                                using JsonDocument argsDoc = JsonDocument.Parse(call.ArgumentsJson);
+                                JsonElement root = argsDoc.RootElement;
+                                if (root.TryGetProperty("selectionOnly", out JsonElement sEl) &&
+                                    (sEl.ValueKind == JsonValueKind.True || sEl.ValueKind == JsonValueKind.False))
+                                    selOnly = sEl.GetBoolean();
+                                if (root.TryGetProperty("stampBaseline", out JsonElement stEl) &&
+                                    (stEl.ValueKind == JsonValueKind.True || stEl.ValueKind == JsonValueKind.False))
+                                    stampBase = stEl.GetBoolean();
+                            }
+                        }
+                        catch { }
+
+                        ReportStage(stampBase ? "🏷️ Stamping BIM round-trip sync baseline..." : "🔄 Inspecting BIM round-trip sync metadata & drift...");
+                        string syncJson = await InvokeOnUiAsync(() =>
+                            RhinoBimSyncInspector.InspectOrStampJson(RhinoDoc.ActiveDoc, selOnly, stampBase)).ConfigureAwait(false);
+
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = syncJson,
+                            IsError = false
                         });
                     }
                     else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolInspectRhinoScene, StringComparison.OrdinalIgnoreCase))
@@ -1090,6 +1206,29 @@ namespace GhCopilot.Rhino.Host
                         totalCreated += exec.CreatedCount;
                         totalModified += exec.ModifiedCount;
                         totalDeleted += exec.DeletedCount;
+                        turnMutatedCount += exec.CreatedCount + exec.ModifiedCount + exec.DeletedCount;
+                        if (exec.CreatedIds.Count > 0 && addedPreviewGeoms.Count < 40)
+                        {
+                            List<global::Rhino.Geometry.GeometryBase> createdCopies = await InvokeOnUiAsync(() =>
+                            {
+                                var list = new List<global::Rhino.Geometry.GeometryBase>();
+                                RhinoDoc? doc = RhinoDoc.ActiveDoc;
+                                if (doc != null)
+                                {
+                                    foreach (Guid cid in exec.CreatedIds.Take(40))
+                                    {
+                                        global::Rhino.DocObjects.RhinoObject? co = doc.Objects.FindId(cid);
+                                        if (co?.Geometry != null && co.Geometry.IsValid)
+                                        {
+                                            global::Rhino.Geometry.GeometryBase? dup = co.Geometry.Duplicate();
+                                            if (dup != null) list.Add(dup);
+                                        }
+                                    }
+                                }
+                                return list;
+                            }).ConfigureAwait(false);
+                            addedPreviewGeoms.AddRange(createdCopies);
+                        }
                         if (exec.Warnings.Count > 0) allWarnings.AddRange(exec.Warnings);
                         if (exec.AppliedNotes.Count > 0) allNotes.AddRange(exec.AppliedNotes);
 
@@ -1138,9 +1277,29 @@ namespace GhCopilot.Rhino.Host
                     }
                 }
 
+                if (turnMutatedCount > 0 &&
+                    string.IsNullOrWhiteSpace(turnCapturedImageBase64) &&
+                    finishedSummary == null &&
+                    autoVisualChecksDone < 2 &&
+                    settings.AutoVerifyViewportAfterBuild)
+                {
+                    autoVisualChecksDone++;
+                    ReportStage("👁️ Auto-capturing post-edit Rhino viewport for closed-loop visual check...");
+                    (string? autoImg, string autoView, string autoMode, _) = await InvokeOnUiAsync(() =>
+                        RhinoViewportInspector.CaptureViewportForVerification("active", "none", 768)).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(autoImg))
+                    {
+                        turnCapturedImageBase64 = autoImg;
+                        turnImageCaption = $"Auto-captured post-edit viewport ({autoView}, {autoMode}). Visually inspect whether the geometry edit truly matches the user's intent (no protruding parts, clean alignment, proper proportions) before calling finish_with_response; if anything looks visibly wrong, repair it now.";
+                    }
+                }
+
                 messages.Add(new LlmToolTurnMessage
                 {
                     Role = "tool",
+                    Text = turnImageCaption ?? string.Empty,
+                    ImageBase64 = turnCapturedImageBase64,
+                    ImageMimeType = string.IsNullOrWhiteSpace(turnCapturedImageBase64) ? null : "image/png",
                     ToolResults = toolResults
                 });
 
@@ -1150,8 +1309,22 @@ namespace GhCopilot.Rhino.Host
                 }
             }
 
-            RhinoViewportSnapshot afterViewport = await InvokeOnUiAsync(() =>
-                RhinoViewportInspector.InspectActiveDoc(captureImage: captureAfterImage)).ConfigureAwait(false);
+            int totalMutatedAll = totalCreated + totalModified + totalDeleted;
+            bool shouldCaptureFinalImage = captureAfterImage || totalMutatedAll > 0;
+            (RhinoViewportSnapshot afterViewport, bool diffPreviewActive, string diffPreviewSummary) = await InvokeOnUiAsync(() =>
+            {
+                RhinoDoc? doc = RhinoDoc.ActiveDoc;
+                if (totalMutatedAll > 0 && (addedPreviewGeoms.Count > 0 || removedPreviewGeoms.Count > 0))
+                {
+                    string diffLabel = $"+{totalCreated} created, ~{totalModified} modified, -{totalDeleted} removed";
+                    _diffPreview.Activate(doc, addedPreviewGeoms, removedPreviewGeoms, diffLabel);
+                }
+                RhinoViewportSnapshot afterSnap = RhinoViewportInspector.InspectActiveDoc(captureImage: shouldCaptureFinalImage);
+                return (afterSnap, _diffPreview.HasActivePreview, _diffPreview.ActiveSummary);
+            }).ConfigureAwait(false);
+
+            foreach (var g in addedPreviewGeoms) { try { g.Dispose(); } catch { } }
+            foreach (var g in removedPreviewGeoms) { try { g.Dispose(); } catch { } }
 
             RhinoStateChanged?.Invoke(this, EventArgs.Empty);
 
@@ -1207,7 +1380,9 @@ namespace GhCopilot.Rhino.Host
                 Provider = settings.Provider,
                 ViewportImageBase64Png = afterViewport.ViewportImageBase64Png,
                 ViewportVerificationSummary = afterSummary,
-                UserChoiceJson = userChoiceJson
+                UserChoiceJson = userChoiceJson,
+                HasDiffPreview = diffPreviewActive,
+                DiffPreviewSummary = diffPreviewSummary
             });
         }
 
@@ -1218,15 +1393,15 @@ namespace GhCopilot.Rhino.Host
                 ? "\nYou ALSO have external Rhino-scoped MCP tools (prefixed with 'mcp__') for specialized capabilities; call them whenever helpful."
                 : string.Empty;
 
-            return baseDoc + "\n\nNATIVE TOOL CALLING WORKFLOW (GROUND -> PLAN -> EXECUTE -> VERIFY):\n" +
-                "1. GROUND FIRST (NEVER GUESS): Whenever the user mentions existing geometry ('this roof', 'these walls', 'selected', 'protruding', 'trim', 'cut', 'fix', 'align', or attaches a screenshot), call 'inspect_rhino_selection' FIRST. It returns exact selected GUIDs, solid/open Brep status, layers, bounding boxes, AND nearby/overlapping objects with spatial relation tags (extends_above_selection_z, extends_outside_selection_xy, intersects_selection_bbox). Use 'inspect_rhino_scene' for broader document metadata.\n" +
+            return baseDoc + "\n\nNATIVE TOOL CALLING WORKFLOW (GROUND -> PLAN -> EXECUTE -> VISUAL VERIFY):\n" +
+                "1. GROUND FIRST (NEVER GUESS): Whenever the user mentions existing geometry ('this roof', 'these walls', 'selected', 'protruding', 'trim', 'cut', 'fix', 'align', or attaches a screenshot), call 'inspect_rhino_selection' FIRST. It returns exact selected GUIDs, solid/open Brep status, layers, bounding boxes, AND nearby/overlapping objects with spatial relation tags (extends_above_selection_z, extends_outside_selection_xy, intersects_selection_bbox). Use 'inspect_bim_sync_state' whenever checking or stamping Rhino <-> Revit BIM round-trip metadata (BIM_SyncId, BIM_Category, BIM_Level, BIM_GeometryHash). Use 'inspect_rhino_scene' for broader document metadata.\n" +
                 "2. DISAMBIGUATE ONLY WHEN GENUINELY AMBIGUOUS: If the prompt has 2+ materially different geometric interpretations (e.g., trim walls only below a sloped roof surface vs. also clip outside the roof plan footprint, or nothing is selected when the user said 'this selected roof'), call 'ask_user_options' with your measured diagnosis and 2-4 crisp numbered choices (1..N + Other). If the intent is clear from selection + prompt + image, proceed directly without unnecessary back-and-forth.\n" +
                 "3. PICK THE RIGHT EXECUTION TOOL:\n" +
                 "   - Use 'execute_rhino_ops' for clean primitives, simple transforms, layers, naming, colors, and viewport operations.\n" +
                 "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), and print concise counts/diagnostics.\n" +
-                "4. VERIFY & SELF-REPAIR AUTONOMOUSLY: Inspect the returned created/modified/deleted counts, stdout, and invalidGeometryCount/openBrepCount. If a split/boolean produced 0 changes, threw an exception, or rolled back, diagnose WHY (e.g., tolerance, open Brep vs solid, cutter not extending past wall bounds, Extrusion needing .ToBrep()), fix your approach, and retry autonomously. Never stop mid-task expecting the user to type 'continue'." +
+                "4. CLOSED-LOOP TOPOLOGY + VISUAL SELF-VERIFICATION: Inspect returned created/modified/deleted counts, stdout, invalidGeometryCount/openBrepCount, AND the attached post-edit viewport render (or call 'capture_rhino_viewport' from Perspective/Top/Front). Visually confirm that the edit actually solved the problem (e.g. no protruding walls remain, cuts are clean). If anything looks wrong, rolled back, or left invalid/open geometry, diagnose why and fix it autonomously before finishing. Never stop mid-task expecting the user to type 'continue'." +
                 mcpHint + "\n" +
-                "5. FINISH CLEANLY: Once verified, call 'finish_with_response' with a concise summary of what was inspected, modified, and verified (or 'ask_user_options' if a user decision is needed).";
+                "5. FINISH CLEANLY: Once both topology and visual render look right, call 'finish_with_response' with a concise summary of what was inspected, modified, and verified (or 'ask_user_options' if a user decision is needed).";
         }
 
         private static string FormatUserOptionsAsMarkdown(string argsJson, string fallbackText)

@@ -108,7 +108,10 @@ namespace GhCopilot.Rhino.Host
         {
             string host = DetectHostType();
             string requestedModeNorm = (request?.Mode ?? string.Empty).Trim().ToLowerInvariant();
-            if (request is null || (requestedModeNorm != "rhino_context" && string.IsNullOrWhiteSpace(request.Prompt)))
+            bool allowEmptyPrompt = requestedModeNorm == "rhino_context"
+                || requestedModeNorm == "preview_accept"
+                || requestedModeNorm == "preview_reject";
+            if (request is null || (!allowEmptyPrompt && string.IsNullOrWhiteSpace(request.Prompt)))
             {
                 var emptyErr = new HeadlessPromptResponse
                 {
@@ -118,6 +121,33 @@ namespace GhCopilot.Rhino.Host
                 };
                 emptyErr.Errors.Add("Prompt must not be empty.");
                 return emptyErr;
+            }
+
+            if (requestedModeNorm == "preview_accept" || requestedModeNorm == "preview_reject")
+            {
+                if (CopilotHostRegistry.RhinoBridge is RhinoHostBridge diffRhino)
+                {
+                    string msg = requestedModeNorm == "preview_accept"
+                        ? diffRhino.AcceptDiffPreview()
+                        : diffRhino.RejectDiffPreview();
+                    return new HeadlessPromptResponse
+                    {
+                        Status = "ok",
+                        Summary = msg,
+                        Explanation = msg,
+                        Host = host,
+                        HasDiffPreview = false
+                    };
+                }
+
+                var noDiffBridge = new HeadlessPromptResponse
+                {
+                    Status = "error",
+                    Summary = "Rhino Direct host bridge is unavailable.",
+                    Host = host
+                };
+                noDiffBridge.Errors.Add(noDiffBridge.Summary);
+                return noDiffBridge;
             }
 
             if (requestedModeNorm == "rhino_context")
@@ -572,7 +602,10 @@ namespace GhCopilot.Rhino.Host
                 ModelId = resp.ModelId ?? string.Empty,
                 Provider = resp.Provider ?? string.Empty,
                 Host = host,
-                UserChoiceJson = resp.UserChoiceJson
+                UserChoiceJson = resp.UserChoiceJson,
+                ViewportImageBase64Png = resp.ViewportImageBase64Png,
+                HasDiffPreview = resp.HasDiffPreview,
+                DiffPreviewSummary = resp.DiffPreviewSummary ?? string.Empty
             };
 
             if (!resp.IsSuccess && !string.IsNullOrWhiteSpace(resp.StatusLine))

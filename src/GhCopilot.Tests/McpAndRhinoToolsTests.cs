@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using GhCopilot.Core.Eval;
 using GhCopilot.Core.Llm;
 using GhCopilot.Core.Mcp;
 using GhCopilot.Core.Rhino;
@@ -73,8 +74,12 @@ namespace GhCopilot.Tests
         public void RhinoToolSchemaFactory_BuildsGeminiSafeSchemas_AndParsesOps()
         {
             List<LlmToolDeclaration> decls = RhinoToolSchemaFactory.BuildToolDeclarations();
-            Assert.Equal(6, decls.Count);
+            Assert.Equal(8, decls.Count);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectRhinoScene);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectRhinoSelection);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolRunRhinoPython);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolCaptureRhinoViewport);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectBimSyncState);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolExecuteRhinoOps);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolFinishWithResponse);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolAskUserOptions);
@@ -218,6 +223,53 @@ namespace GhCopilot.Tests
 
             string promptBlock = RhinoKnowledgePack.FormatForPrompt(roofMatches);
             Assert.Contains("[CURATED RHINO/GH RECIPES & PITFALLS", promptBlock, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void BimRoundTripMetadata_ComputesDeterministicFingerprint_AndDiffsDriftCleanly()
+        {
+            string hashA1 = BimRoundTripMetadata.ComputeGeometryFingerprint(0, 0, 0, 10, 0.3, 3.5, 6, true);
+            string hashA2 = BimRoundTripMetadata.ComputeGeometryFingerprint(0, 0, 0, 10, 0.3, 3.5, 6, true);
+            string hashTrimmed = BimRoundTripMetadata.ComputeGeometryFingerprint(0, 0, 0, 10, 0.3, 3.0, 6, true);
+
+            Assert.Equal(hashA1, hashA2);
+            Assert.NotEqual(hashA1, hashTrimmed);
+
+            var baseline = new List<BimSyncRecord>
+            {
+                new BimSyncRecord { SyncId = "sync-wall-1", Category = "Walls", Level = "L1", CurrentGeometryHash = hashA1, IsSolid = true, IsValid = true },
+                new BimSyncRecord { SyncId = "sync-wall-2", Category = "Walls", Level = "L1", CurrentGeometryHash = hashA1, IsSolid = true, IsValid = true },
+                new BimSyncRecord { SyncId = "sync-old", Category = "Walls", Level = "L1", CurrentGeometryHash = hashA1, IsSolid = true, IsValid = true }
+            };
+            var current = new List<BimSyncRecord>
+            {
+                new BimSyncRecord { SyncId = "sync-wall-1", Category = "Walls", Level = "L1", CurrentGeometryHash = hashTrimmed, IsSolid = true, IsValid = true },
+                new BimSyncRecord { SyncId = "sync-wall-2", Category = "Walls", Level = "L1", CurrentGeometryHash = hashA1, IsSolid = true, IsValid = true },
+                new BimSyncRecord { SyncId = "sync-new-roof", Category = "Roofs", Level = "Roof", CurrentGeometryHash = hashTrimmed, IsSolid = false, IsValid = true }
+            };
+
+            BimSyncDiff diff = BimRoundTripMetadata.DiffSyncManifests(baseline, current);
+            Assert.Single(diff.Added);
+            Assert.Single(diff.Modified);
+            Assert.Single(diff.Deleted);
+            Assert.Single(diff.Unchanged);
+            Assert.Equal("sync-wall-1", diff.Modified[0].SyncId);
+            Assert.Contains(diff.ConstraintWarnings, w => w.Contains("Open Brep", StringComparison.OrdinalIgnoreCase));
+        }
+
+        [Fact]
+        public void BuiltInEvalSuite_All12RhinoBenchmarkCases_PassDeterministically()
+        {
+            Assert.Equal(24, BuiltInEvalSuite.GetAllCases().Count);
+
+            EvalSuiteReport report = BuiltInEvalSuite.RunOfflineRhinoEvaluations();
+            Assert.Equal(12, report.TotalCases);
+            Assert.Equal(12, report.PassedCases);
+            Assert.Equal(100.0, report.PassRatePercent);
+
+            string md = report.FormatMarkdownSummary();
+            Assert.Contains("12/12 passed (100.0%)", md, StringComparison.Ordinal);
+            Assert.Contains("rhino-01-trim-walls-roof", md, StringComparison.Ordinal);
         }
 
         private static void AssertNoEmptyObjectProperties(JsonElement el)
