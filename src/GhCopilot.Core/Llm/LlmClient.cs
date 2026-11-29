@@ -447,6 +447,645 @@ namespace GhCopilot.Core.Llm
             return new LlmCallResult(raw.Text, usage);
         }
 
+        /// <summary>
+        /// Calls the configured LLM provider using native multi-turn function/tool calling
+        /// (Gemini functionDeclarations, Anthropic tool_use, or OpenAI tools).
+        /// </summary>
+        public async Task<LlmToolTurnResult> GenerateToolTurnAsync(
+            string apiKey,
+            string modelId,
+            string systemInstruction,
+            IReadOnlyList<LlmToolTurnMessage> messages,
+            IReadOnlyList<LlmToolDeclaration> tools,
+            TimeSpan? timeout = null,
+            CancellationToken cancellationToken = default,
+            string provider = "Gemini",
+            string? customEndpointUrl = null)
+        {
+            string cleanKey = SanitizeApiKey(apiKey);
+            ValidateKeyAndModel(cleanKey, modelId, out string normalizedModel);
+            string normalizedProvider = NormalizeProvider(provider);
+            TimeSpan effectiveTimeout = timeout ?? TimeSpan.FromSeconds(Settings.AppSettings.DefaultRequestTimeoutSeconds);
+            var stopwatch = Stopwatch.StartNew();
+
+            LlmToolTurnResult result;
+            if (normalizedProvider == "Anthropic")
+            {
+                result = await SendAnthropicToolTurnAsync(
+                    cleanKey,
+                    normalizedModel,
+                    systemInstruction,
+                    messages,
+                    tools,
+                    effectiveTimeout,
+                    customEndpointUrl,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else if (normalizedProvider == "OpenAI")
+            {
+                result = await SendOpenAiToolTurnAsync(
+                    cleanKey,
+                    normalizedModel,
+                    systemInstruction,
+                    messages,
+                    tools,
+                    effectiveTimeout,
+                    customEndpointUrl,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                result = await SendGeminiToolTurnAsync(
+                    cleanKey,
+                    normalizedModel,
+                    systemInstruction,
+                    messages,
+                    tools,
+                    effectiveTimeout,
+                    customEndpointUrl,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            stopwatch.Stop();
+            result.Usage.DurationMs = stopwatch.ElapsedMilliseconds;
+            result.Usage.Provider = normalizedProvider;
+            result.Usage.ModelId = normalizedModel;
+            LastCallUsage = result.Usage;
+            return result;
+        }
+
+        private async Task<LlmToolTurnResult> SendGeminiToolTurnAsync(
+            string apiKey,
+            string normalizedModelId,
+            string systemInstruction,
+            IReadOnlyList<LlmToolTurnMessage> messages,
+            IReadOnlyList<LlmToolDeclaration> tools,
+            TimeSpan timeout,
+            string? customEndpointUrl,
+            CancellationToken cancellationToken)
+        {
+            string baseEndpoint = string.IsNullOrWhiteSpace(customEndpointUrl) ? _baseUrl : customEndpointUrl!.TrimEnd('/');
+            string url = $"{baseEndpoint}/models/{Uri.EscapeDataString(normalizedModelId)}:generateContent";
+
+            var tempDocs = new List<JsonDocument>();
+            string requestJson;
+            try
+            {
+                var contentsList = new List<object>();
+                if (messages != null)
+                {
+                    foreach (LlmToolTurnMessage msg in messages)
+                    {
+                        string role = (msg.Role ?? "user").Trim().ToLowerInvariant();
+                        if (role == "assistant")
+                        {
+                            object partsObj;
+                            if (!string.IsNullOrWhiteSpace(msg.RawProviderPartsJson))
+                            {
+                                partsObj = CloneJsonElement(msg.RawProviderPartsJson!, tempDocs);
+                            }
+                            else
+                            {
+                                var parts = new List<object>();
+                                if (!string.IsNullOrWhiteSpace(msg.Text))
+                                {
+                                    parts.Add(new { text = msg.Text });
+                                }
+                                if (msg.ToolCalls != null)
+                                {
+                                    foreach (LlmToolCall tc in msg.ToolCalls)
+                                    {
+                                        JsonElement argsEl = CloneJsonObjectOrEmpty(tc.ArgumentsJson, tempDocs);
+                                        if (!string.IsNullOrWhiteSpace(tc.ThoughtSignature))
+                                        {
+                                            parts.Add(new
+                                            {
+                                                functionCall = new { name = tc.Name, args = argsEl },
+                                                thoughtSignature = tc.ThoughtSignature
+                                            });
+                                        }
+                                        else
+                                        {
+                                            parts.Add(new
+                                            {
+                                                functionCall = new { name = tc.Name, args = argsEl }
+                                            });
+                                        }
+                                    }
+                                }
+                                if (parts.Count == 0) parts.Add(new { text = string.Empty });
+                                partsObj = parts;
+                            }
+                            contentsList.Add(new { role = "model", parts = partsObj });
+                        }
+                        else if (role == "tool")
+                        {
+                            var parts = new List<object>();
+                            if (msg.ToolResults != null)
+                            {
+                                foreach (LlmToolResult tr in msg.ToolResults)
+                                {
+                                    JsonElement respObj = CloneJsonObjectOrWrap(tr.ResultJson, tempDocs);
+                                    parts.Add(new
+                                    {
+                                        functionResponse = new
+                                        {
+                                            name = tr.ToolName,
+                                            response = respObj
+                                        }
+                                    });
+                                }
+                            }
+                            if (parts.Count > 0)
+                            {
+                                contentsList.Add(new { role = "user", parts });
+                            }
+                        }
+                        else
+                        {
+                            contentsList.Add(new
+                            {
+                                role = "user",
+                                parts = new[] { new { text = msg.Text ?? string.Empty } }
+                            });
+                        }
+                    }
+                }
+
+                var payload = new Dictionary<string, object>
+                {
+                    ["systemInstruction"] = new { parts = new[] { new { text = systemInstruction ?? string.Empty } } },
+                    ["contents"] = contentsList,
+                    ["generationConfig"] = new { temperature = 0.1 }
+                };
+
+                if (tools != null && tools.Count > 0)
+                {
+                    var decls = new List<object>(tools.Count);
+                    foreach (LlmToolDeclaration t in tools)
+                    {
+                        decls.Add(new
+                        {
+                            name = t.Name,
+                            description = t.Description,
+                            parameters = CloneJsonObjectOrEmpty(t.ParametersSchemaJson, tempDocs)
+                        });
+                    }
+                    payload["tools"] = new[] { new { functionDeclarations = decls } };
+                    payload["toolConfig"] = new { functionCallingConfig = new { mode = "AUTO" } };
+                }
+
+                requestJson = JsonSerializer.Serialize(payload);
+            }
+            finally
+            {
+                foreach (JsonDocument d in tempDocs) d.Dispose();
+            }
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(requestJson, Encoding.UTF8, "application/json")
+            };
+            request.Headers.Add("x-goog-api-key", apiKey);
+
+            string responseBody = await SendAndReadBodyAsync(request, apiKey, timeout, cancellationToken).ConfigureAwait(false);
+            using JsonDocument doc = ParseJsonDocument(responseBody, apiKey);
+
+            if (!doc.RootElement.TryGetProperty("candidates", out JsonElement candidates) ||
+                candidates.ValueKind != JsonValueKind.Array ||
+                candidates.GetArrayLength() == 0)
+            {
+                throw new LlmApiException("Gemini tool turn response contained no candidates.");
+            }
+
+            JsonElement firstCandidate = candidates[0];
+            if (!firstCandidate.TryGetProperty("content", out JsonElement content) ||
+                !content.TryGetProperty("parts", out JsonElement partsEl) ||
+                partsEl.ValueKind != JsonValueKind.Array)
+            {
+                throw new LlmApiException("Gemini tool turn candidate contained no content parts.");
+            }
+
+            var turnResult = new LlmToolTurnResult
+            {
+                RawProviderPartsJson = partsEl.GetRawText()
+            };
+
+            var sbText = new StringBuilder();
+            int callSeq = 0;
+            foreach (JsonElement part in partsEl.EnumerateArray())
+            {
+                bool isThought = part.TryGetProperty("thought", out JsonElement thEl) && thEl.ValueKind == JsonValueKind.True;
+                if (!isThought && part.TryGetProperty("text", out JsonElement txtEl) && txtEl.ValueKind == JsonValueKind.String)
+                {
+                    sbText.Append(txtEl.GetString());
+                }
+
+                if (part.TryGetProperty("functionCall", out JsonElement fcEl) && fcEl.ValueKind == JsonValueKind.Object)
+                {
+                    string fnName = fcEl.TryGetProperty("name", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String
+                        ? (nEl.GetString() ?? string.Empty)
+                        : string.Empty;
+                    string argsJson = fcEl.TryGetProperty("args", out JsonElement aEl)
+                        ? aEl.GetRawText()
+                        : "{}";
+                    string callId = fcEl.TryGetProperty("id", out JsonElement idEl) && idEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(idEl.GetString())
+                        ? idEl.GetString()!
+                        : $"gem_call_{++callSeq}";
+                    string? thoughtSig = null;
+                    if (part.TryGetProperty("thoughtSignature", out JsonElement ts1) && ts1.ValueKind == JsonValueKind.String)
+                        thoughtSig = ts1.GetString();
+                    else if (part.TryGetProperty("thought_signature", out JsonElement ts2) && ts2.ValueKind == JsonValueKind.String)
+                        thoughtSig = ts2.GetString();
+
+                    if (!string.IsNullOrWhiteSpace(fnName))
+                    {
+                        turnResult.ToolCalls.Add(new LlmToolCall
+                        {
+                            Id = callId,
+                            Name = fnName,
+                            ArgumentsJson = argsJson,
+                            ThoughtSignature = thoughtSig
+                        });
+                    }
+                }
+            }
+
+            turnResult.Text = sbText.ToString().Trim();
+            if (doc.RootElement.TryGetProperty("usageMetadata", out JsonElement usageEl) && usageEl.ValueKind == JsonValueKind.Object)
+            {
+                turnResult.Usage.PromptTokens = ReadNonNegativeInt(usageEl, "promptTokenCount");
+                turnResult.Usage.ResponseTokens = ReadNonNegativeInt(usageEl, "candidatesTokenCount");
+                if (turnResult.Usage.ResponseTokens == 0)
+                {
+                    int tot = ReadNonNegativeInt(usageEl, "totalTokenCount");
+                    if (tot > turnResult.Usage.PromptTokens) turnResult.Usage.ResponseTokens = tot - turnResult.Usage.PromptTokens;
+                }
+            }
+
+            return turnResult;
+        }
+
+        private async Task<LlmToolTurnResult> SendAnthropicToolTurnAsync(
+            string apiKey,
+            string normalizedModelId,
+            string systemInstruction,
+            IReadOnlyList<LlmToolTurnMessage> messages,
+            IReadOnlyList<LlmToolDeclaration> tools,
+            TimeSpan timeout,
+            string? customEndpointUrl,
+            CancellationToken cancellationToken)
+        {
+            string baseEndpoint = string.IsNullOrWhiteSpace(customEndpointUrl) ? AnthropicBaseUrl : customEndpointUrl!.TrimEnd('/');
+            string url = $"{baseEndpoint}/messages";
+
+            var tempDocs = new List<JsonDocument>();
+            string requestJson;
+            try
+            {
+                var msgList = new List<object>();
+                if (messages != null)
+                {
+                    foreach (LlmToolTurnMessage msg in messages)
+                    {
+                        string role = (msg.Role ?? "user").Trim().ToLowerInvariant();
+                        if (role == "assistant")
+                        {
+                            var blocks = new List<object>();
+                            if (!string.IsNullOrWhiteSpace(msg.Text))
+                            {
+                                blocks.Add(new { type = "text", text = msg.Text });
+                            }
+                            if (msg.ToolCalls != null)
+                            {
+                                foreach (LlmToolCall tc in msg.ToolCalls)
+                                {
+                                    blocks.Add(new
+                                    {
+                                        type = "tool_use",
+                                        id = tc.Id,
+                                        name = tc.Name,
+                                        input = CloneJsonObjectOrEmpty(tc.ArgumentsJson, tempDocs)
+                                    });
+                                }
+                            }
+                            if (blocks.Count == 0) blocks.Add(new { type = "text", text = string.Empty });
+                            msgList.Add(new { role = "assistant", content = blocks });
+                        }
+                        else if (role == "tool")
+                        {
+                            var blocks = new List<object>();
+                            if (msg.ToolResults != null)
+                            {
+                                foreach (LlmToolResult tr in msg.ToolResults)
+                                {
+                                    blocks.Add(new
+                                    {
+                                        type = "tool_result",
+                                        tool_use_id = tr.CallId,
+                                        content = tr.ResultJson ?? "{}",
+                                        is_error = tr.IsError
+                                    });
+                                }
+                            }
+                            if (blocks.Count > 0) msgList.Add(new { role = "user", content = blocks });
+                        }
+                        else
+                        {
+                            msgList.Add(new { role = "user", content = msg.Text ?? string.Empty });
+                        }
+                    }
+                }
+
+                var payload = new Dictionary<string, object>
+                {
+                    ["model"] = normalizedModelId,
+                    ["max_tokens"] = 4096,
+                    ["temperature"] = 0.1,
+                    ["system"] = systemInstruction ?? string.Empty,
+                    ["messages"] = msgList
+                };
+
+                if (tools != null && tools.Count > 0)
+                {
+                    var decls = new List<object>(tools.Count);
+                    foreach (LlmToolDeclaration t in tools)
+                    {
+                        decls.Add(new
+                        {
+                            name = t.Name,
+                            description = t.Description,
+                            input_schema = CloneJsonObjectOrEmpty(t.ParametersSchemaJson, tempDocs)
+                        });
+                    }
+                    payload["tools"] = decls;
+                }
+
+                requestJson = JsonSerializer.Serialize(payload);
+            }
+            finally
+            {
+                foreach (JsonDocument d in tempDocs) d.Dispose();
+            }
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(requestJson, Encoding.UTF8, "application/json")
+            };
+            request.Headers.Add("x-api-key", apiKey);
+            request.Headers.Add("anthropic-version", "2023-06-01");
+
+            string responseBody = await SendAndReadBodyAsync(request, apiKey, timeout, cancellationToken).ConfigureAwait(false);
+            using JsonDocument doc = ParseJsonDocument(responseBody, apiKey);
+
+            if (!doc.RootElement.TryGetProperty("content", out JsonElement content) ||
+                content.ValueKind != JsonValueKind.Array)
+            {
+                throw new LlmApiException("Anthropic tool turn response contained no content blocks.");
+            }
+
+            var turnResult = new LlmToolTurnResult();
+            var sb = new StringBuilder();
+            foreach (JsonElement block in content.EnumerateArray())
+            {
+                string type = block.TryGetProperty("type", out JsonElement tEl) && tEl.ValueKind == JsonValueKind.String
+                    ? (tEl.GetString() ?? string.Empty)
+                    : string.Empty;
+                if (string.Equals(type, "text", StringComparison.OrdinalIgnoreCase) &&
+                    block.TryGetProperty("text", out JsonElement txtEl) && txtEl.ValueKind == JsonValueKind.String)
+                {
+                    sb.Append(txtEl.GetString());
+                }
+                else if (string.Equals(type, "tool_use", StringComparison.OrdinalIgnoreCase))
+                {
+                    string name = block.TryGetProperty("name", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String ? (nEl.GetString() ?? string.Empty) : string.Empty;
+                    string id = block.TryGetProperty("id", out JsonElement idEl) && idEl.ValueKind == JsonValueKind.String ? (idEl.GetString() ?? string.Empty) : Guid.NewGuid().ToString("N");
+                    string inputJson = block.TryGetProperty("input", out JsonElement inEl) ? inEl.GetRawText() : "{}";
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        turnResult.ToolCalls.Add(new LlmToolCall { Id = id, Name = name, ArgumentsJson = inputJson });
+                    }
+                }
+            }
+
+            turnResult.Text = sb.ToString().Trim();
+            if (doc.RootElement.TryGetProperty("usage", out JsonElement usageEl) && usageEl.ValueKind == JsonValueKind.Object)
+            {
+                turnResult.Usage.PromptTokens = ReadNonNegativeInt(usageEl, "input_tokens");
+                turnResult.Usage.ResponseTokens = ReadNonNegativeInt(usageEl, "output_tokens");
+            }
+            return turnResult;
+        }
+
+        private async Task<LlmToolTurnResult> SendOpenAiToolTurnAsync(
+            string apiKey,
+            string normalizedModelId,
+            string systemInstruction,
+            IReadOnlyList<LlmToolTurnMessage> messages,
+            IReadOnlyList<LlmToolDeclaration> tools,
+            TimeSpan timeout,
+            string? customEndpointUrl,
+            CancellationToken cancellationToken)
+        {
+            string baseEndpoint = string.IsNullOrWhiteSpace(customEndpointUrl) ? OpenAiBaseUrl : customEndpointUrl!.TrimEnd('/');
+            string url = $"{baseEndpoint}/chat/completions";
+
+            var tempDocs = new List<JsonDocument>();
+            string requestJson;
+            try
+            {
+                var msgList = new List<object>
+                {
+                    new { role = "system", content = (object)(systemInstruction ?? string.Empty) }
+                };
+
+                if (messages != null)
+                {
+                    foreach (LlmToolTurnMessage msg in messages)
+                    {
+                        string role = (msg.Role ?? "user").Trim().ToLowerInvariant();
+                        if (role == "assistant")
+                        {
+                            if (msg.ToolCalls != null && msg.ToolCalls.Count > 0)
+                            {
+                                var calls = new List<object>(msg.ToolCalls.Count);
+                                foreach (LlmToolCall tc in msg.ToolCalls)
+                                {
+                                    calls.Add(new
+                                    {
+                                        id = tc.Id,
+                                        type = "function",
+                                        function = new { name = tc.Name, arguments = tc.ArgumentsJson ?? "{}" }
+                                    });
+                                }
+                                msgList.Add(new
+                                {
+                                    role = "assistant",
+                                    content = string.IsNullOrWhiteSpace(msg.Text) ? (string?)null : msg.Text,
+                                    tool_calls = calls
+                                });
+                            }
+                            else
+                            {
+                                msgList.Add(new { role = "assistant", content = (object)(msg.Text ?? string.Empty) });
+                            }
+                        }
+                        else if (role == "tool")
+                        {
+                            if (msg.ToolResults != null)
+                            {
+                                foreach (LlmToolResult tr in msg.ToolResults)
+                                {
+                                    msgList.Add(new
+                                    {
+                                        role = "tool",
+                                        tool_call_id = tr.CallId,
+                                        content = tr.ResultJson ?? "{}"
+                                    });
+                                }
+                            }
+                        }
+                        else
+                        {
+                            msgList.Add(new { role = "user", content = (object)(msg.Text ?? string.Empty) });
+                        }
+                    }
+                }
+
+                var payload = new Dictionary<string, object>
+                {
+                    ["model"] = normalizedModelId,
+                    ["temperature"] = 0.1,
+                    ["messages"] = msgList
+                };
+
+                if (tools != null && tools.Count > 0)
+                {
+                    var decls = new List<object>(tools.Count);
+                    foreach (LlmToolDeclaration t in tools)
+                    {
+                        decls.Add(new
+                        {
+                            type = "function",
+                            function = new
+                            {
+                                name = t.Name,
+                                description = t.Description,
+                                parameters = CloneJsonObjectOrEmpty(t.ParametersSchemaJson, tempDocs)
+                            }
+                        });
+                    }
+                    payload["tools"] = decls;
+                }
+
+                requestJson = JsonSerializer.Serialize(payload);
+            }
+            finally
+            {
+                foreach (JsonDocument d in tempDocs) d.Dispose();
+            }
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(requestJson, Encoding.UTF8, "application/json")
+            };
+            request.Headers.Add("Authorization", $"Bearer {apiKey}");
+
+            string responseBody = await SendAndReadBodyAsync(request, apiKey, timeout, cancellationToken).ConfigureAwait(false);
+            using JsonDocument doc = ParseJsonDocument(responseBody, apiKey);
+
+            if (!doc.RootElement.TryGetProperty("choices", out JsonElement choices) ||
+                choices.ValueKind != JsonValueKind.Array ||
+                choices.GetArrayLength() == 0)
+            {
+                throw new LlmApiException("OpenAI tool turn response contained no choices.");
+            }
+
+            JsonElement msgObj = choices[0].GetProperty("message");
+            var turnResult = new LlmToolTurnResult
+            {
+                Text = msgObj.TryGetProperty("content", out JsonElement cEl) && cEl.ValueKind == JsonValueKind.String
+                    ? (cEl.GetString() ?? string.Empty).Trim()
+                    : string.Empty
+            };
+
+            if (msgObj.TryGetProperty("tool_calls", out JsonElement tcArr) && tcArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement tcEl in tcArr.EnumerateArray())
+                {
+                    string callId = tcEl.TryGetProperty("id", out JsonElement idEl) && idEl.ValueKind == JsonValueKind.String
+                        ? (idEl.GetString() ?? Guid.NewGuid().ToString("N"))
+                        : Guid.NewGuid().ToString("N");
+                    if (tcEl.TryGetProperty("function", out JsonElement fnEl) && fnEl.ValueKind == JsonValueKind.Object)
+                    {
+                        string name = fnEl.TryGetProperty("name", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String ? (nEl.GetString() ?? string.Empty) : string.Empty;
+                        string args = fnEl.TryGetProperty("arguments", out JsonElement aEl) && aEl.ValueKind == JsonValueKind.String ? (aEl.GetString() ?? "{}") : "{}";
+                        if (!string.IsNullOrWhiteSpace(name))
+                        {
+                            turnResult.ToolCalls.Add(new LlmToolCall { Id = callId, Name = name, ArgumentsJson = args });
+                        }
+                    }
+                }
+            }
+
+            if (doc.RootElement.TryGetProperty("usage", out JsonElement usageEl) && usageEl.ValueKind == JsonValueKind.Object)
+            {
+                turnResult.Usage.PromptTokens = ReadNonNegativeInt(usageEl, "prompt_tokens");
+                turnResult.Usage.ResponseTokens = ReadNonNegativeInt(usageEl, "completion_tokens");
+            }
+            return turnResult;
+        }
+
+        private static JsonElement CloneJsonElement(string rawJson, List<JsonDocument> trackedDocs)
+        {
+            var doc = JsonDocument.Parse(rawJson);
+            trackedDocs.Add(doc);
+            return doc.RootElement.Clone();
+        }
+
+        private static JsonElement CloneJsonObjectOrEmpty(string? rawJson, List<JsonDocument> trackedDocs)
+        {
+            if (!string.IsNullOrWhiteSpace(rawJson))
+            {
+                try
+                {
+                    var doc = JsonDocument.Parse(rawJson!);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        trackedDocs.Add(doc);
+                        return doc.RootElement.Clone();
+                    }
+                    doc.Dispose();
+                }
+                catch { }
+            }
+            var fallback = JsonDocument.Parse("{\"type\":\"object\",\"properties\":{}}");
+            trackedDocs.Add(fallback);
+            return fallback.RootElement.Clone();
+        }
+
+        private static JsonElement CloneJsonObjectOrWrap(string? rawJson, List<JsonDocument> trackedDocs)
+        {
+            if (!string.IsNullOrWhiteSpace(rawJson))
+            {
+                try
+                {
+                    var doc = JsonDocument.Parse(rawJson!);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        trackedDocs.Add(doc);
+                        return doc.RootElement.Clone();
+                    }
+                    doc.Dispose();
+                }
+                catch { }
+            }
+            string wrapped = JsonSerializer.Serialize(new { result = rawJson ?? string.Empty });
+            var wrapDoc = JsonDocument.Parse(wrapped);
+            trackedDocs.Add(wrapDoc);
+            return wrapDoc.RootElement.Clone();
+        }
+
         private async Task<(string Text, int PromptTokens, int ResponseTokens)> GenerateGraphJsonCoreAsync(
             string cleanKey,
             string modelId,
