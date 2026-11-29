@@ -716,6 +716,14 @@ namespace GhCopilot.Rhino.Host
 
             string systemPrompt = BuildNativeToolLoopSystem(mcpTools.Count > 0);
             string initialPayload = RhinoPromptBuilder.BuildPayload(Session, beforeSnapshot, effectiveUser, lastCreated);
+            if (effectiveUser.IndexOf("[PROVEN RHINO/GH KNOWLEDGE SKILLS", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                List<RhinoKnowledgeEntry> matchedKnowledge = RhinoKnowledgePack.RetrieveTopK(effectiveUser, topK: 3);
+                if (matchedKnowledge.Count > 0)
+                {
+                    initialPayload += "\n\n" + RhinoKnowledgePack.FormatForPrompt(matchedKnowledge);
+                }
+            }
 
             var messages = new List<LlmToolTurnMessage>
             {

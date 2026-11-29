@@ -190,6 +190,36 @@ namespace GhCopilot.Tests
             Assert.False(RhinoPythonSafetyValidator.Validate("open('foo.txt', 'w').write('x')").IsAllowed);
         }
 
+        [Fact]
+        public void RhinoKnowledgePack_Contains18CuratedEntries_AndRetrievesRoofWallTrimAndBooleanPitfalls()
+        {
+            Assert.Equal(18, RhinoKnowledgePack.All.Count);
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var slugs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (RhinoKnowledgeEntry entry in RhinoKnowledgePack.All)
+            {
+                Assert.False(string.IsNullOrWhiteSpace(entry.Id));
+                Assert.False(string.IsNullOrWhiteSpace(entry.Slug));
+                Assert.False(string.IsNullOrWhiteSpace(entry.Title));
+                Assert.False(string.IsNullOrWhiteSpace(entry.MarkdownContent));
+                Assert.True(ids.Add(entry.Id), $"Duplicate ID: {entry.Id}");
+                Assert.True(slugs.Add(entry.Slug), $"Duplicate Slug: {entry.Slug}");
+            }
+
+            List<RhinoKnowledgeEntry> roofMatches = RhinoKnowledgePack.RetrieveTopK("walls protruding above selected roof trim cut", 3);
+            Assert.NotEmpty(roofMatches);
+            Assert.Equal("builtin-rhino-trim-walls-to-roof", roofMatches[0].Id);
+
+            List<RhinoKnowledgeEntry> boolMatches = RhinoKnowledgePack.RetrieveTopK("boolean difference failed extrusion", 3);
+            Assert.Contains(boolMatches, m =>
+                m.Id == "builtin-rhino-extrusion-to-brep-pitfall" ||
+                m.Id == "builtin-rhino-boolean-failure-recovery");
+
+            string promptBlock = RhinoKnowledgePack.FormatForPrompt(roofMatches);
+            Assert.Contains("[CURATED RHINO/GH RECIPES & PITFALLS", promptBlock, StringComparison.Ordinal);
+        }
+
         private static void AssertNoEmptyObjectProperties(JsonElement el)
         {
             if (el.ValueKind == JsonValueKind.Object)
