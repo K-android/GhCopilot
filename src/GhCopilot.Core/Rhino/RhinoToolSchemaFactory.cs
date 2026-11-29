@@ -1,0 +1,334 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using GhCopilot.Core.Llm;
+
+namespace GhCopilot.Core.Rhino
+{
+    public sealed class RhinoVerificationReport
+    {
+        [JsonPropertyName("passed")]
+        public bool Passed { get; set; }
+
+        [JsonPropertyName("confidence")]
+        public string Confidence { get; set; } = "high";
+
+        [JsonPropertyName("summary")]
+        public string Summary { get; set; } = string.Empty;
+
+        [JsonPropertyName("checks")]
+        public List<string> Checks { get; set; } = new List<string>();
+
+        [JsonPropertyName("issues")]
+        public List<string> Issues { get; set; } = new List<string>();
+    }
+
+    public static class RhinoVerificationEngine
+    {
+        public static RhinoVerificationReport Verify(
+            RhinoActionPlan? plan,
+            int createdCount,
+            int modifiedCount,
+            int deletedCount,
+            int invalidGeometryCount,
+            int openBrepCount,
+            IReadOnlyList<string>? warnings = null)
+        {
+            var report = new RhinoVerificationReport();
+            int mutated = Math.Max(0, createdCount) + Math.Max(0, modifiedCount) + Math.Max(0, deletedCount);
+            bool hasWriteOps = plan?.HasWriteOperations == true;
+
+            if (invalidGeometryCount > 0)
+            {
+                report.Issues.Add($"{invalidGeometryCount} invalid Rhino geometry object(s) detected in the document.");
+            }
+            else
+            {
+                report.Checks.Add("No invalid Rhino geometry objects.");
+            }
+
+            if (hasWriteOps && mutated == 0)
+            {
+                string warnDetail = warnings != null && warnings.Count > 0
+                    ? string.Join("; ", warnings.Take(3))
+                    : "Write operations produced 0 created/modified/deleted objects.";
+                report.Issues.Add(warnDetail);
+            }
+            else if (hasWriteOps)
+            {
+                report.Checks.Add($"Applied {mutated} Rhino document change(s) (created={createdCount}, modified={modifiedCount}, deleted={deletedCount}).");
+            }
+
+            if (openBrepCount > 0)
+            {
+                report.Checks.Add($"Note: {openBrepCount} open Brep(s) present (verify if solid/closed geometry was expected).");
+            }
+
+            if (warnings != null && warnings.Count > 0 && report.Issues.Count == 0)
+            {
+                report.Checks.Add($"Executor notes: {string.Join("; ", warnings.Take(3))}");
+            }
+
+            report.Passed = report.Issues.Count == 0;
+            if (!report.Passed)
+            {
+                report.Confidence = "low";
+                report.Summary = "Rhino verification failed: " + string.Join(" | ", report.Issues);
+            }
+            else if (openBrepCount > 0 || (warnings != null && warnings.Count > 0))
+            {
+                report.Confidence = "medium";
+                report.Summary = $"Verified Rhino geometry ({mutated} change(s), 0 invalid objects, {openBrepCount} open Brep(s)).";
+            }
+            else
+            {
+                report.Confidence = "high";
+                report.Summary = $"Verified clean Rhino geometry ({mutated} change(s), 0 invalid objects).";
+            }
+
+            return report;
+        }
+    }
+
+    /// <summary>
+    /// Builds Gemini/Anthropic/OpenAI-compatible native function calling declarations for Mantis (Rhino Direct Mode).
+    /// Note: Schemas strictly avoid additionalProperties and empty nested properties:{} objects for Gemini compatibility.
+    /// </summary>
+    public static class RhinoToolSchemaFactory
+    {
+        public const string ToolExecuteRhinoOps = "execute_rhino_ops";
+        public const string ToolInspectRhinoScene = "inspect_rhino_scene";
+        public const string ToolFinishWithResponse = "finish_with_response";
+
+        private static readonly JsonSerializerOptions ParseOptions = new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true
+        };
+
+        public static List<LlmToolDeclaration> BuildToolDeclarations()
+        {
+            return new List<LlmToolDeclaration>
+            {
+                new LlmToolDeclaration
+                {
+                    Name = ToolInspectRhinoScene,
+                    Description = "Inspect live active Rhino document metadata: document name, units, layer list, total/selected object counts, last created objects, invalid geometry count, and open Brep count.",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            includeDetails = new
+                            {
+                                type = "boolean",
+                                description = "Include sample object names and scene bounding box details."
+                            }
+                        }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolExecuteRhinoOps,
+                    Description = "Execute one or more compiled Rhino 3D modeling, transform, layer, or viewport operations directly in the active Rhino document. Supported op values: add_point, add_line, add_arc, add_circle, add_ellipse, add_polygon, add_rectangle, add_polyline, add_helix, add_box, add_sphere, add_cylinder, add_cone, add_torus, extrude, loft, revolve, sweep1, pipe, planar_srf, cap_planar_holes, offset_curve, offset_surface, fillet_edges, boolean_union, boolean_difference, boolean_intersection, contour_slice, move, rotate, scale, mirror, twist, taper, copy, array_linear, array_polar, delete, create_layer, set_layer, set_color, rename, select, hide, show, set_display_mode, zoom, set_view, set_camera, join_breps, flip_normals, rebuild_curve, set_user_text, analyze_geometry, check_intersections.",
+                    ParametersSchemaJson = BuildExecuteRhinoOpsSchemaJson()
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolFinishWithResponse,
+                    Description = "Call when your Rhino task or question is complete to deliver the final response summary to the user.",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            summary = new
+                            {
+                                type = "string",
+                                description = "Clear, concise summary of what was created, modified, or inspected in Rhino."
+                            }
+                        },
+                        required = new[] { "summary" }
+                    })
+                }
+            };
+        }
+
+        private static string BuildExecuteRhinoOpsSchemaJson()
+        {
+            var numberArray = new { type = "array", items = new { type = "number" } };
+            var intArray = new { type = "array", items = new { type = "integer" } };
+            var opSchema = new
+            {
+                type = "object",
+                properties = new Dictionary<string, object>
+                {
+                    ["op"] = new { type = "string", description = "Exact Rhino operation name (e.g. add_box, extrude, loft, boolean_difference, array_polar)." },
+                    ["target"] = new { type = "string", description = "Target selector ('selected', 'last_created', 'turn_created', 'all', 'name:Wall|Roof', 'layer:Walls')." },
+                    ["railTarget"] = new { type = "string", description = "Rail curve selector for sweep1." },
+                    ["subtractTarget"] = new { type = "string", description = "Cutter/second solid selector for boolean_difference or boolean_intersection." },
+                    ["layer"] = new { type = "string", description = "Layer name (supports Parent::Child)." },
+                    ["name"] = new { type = "string", description = "Object name attribute." },
+                    ["loftType"] = new { type = "string", description = "normal, loose, tight, straight, or uniform." },
+                    ["capMode"] = new { type = "string", description = "flat, round, or none." },
+                    ["displayMode"] = new { type = "string", description = "Wireframe, Shaded, Rendered, Ghosted, Arctic, Monochrome, etc." },
+                    ["scope"] = new { type = "string", description = "Scope selector for zoom/visibility/selection." },
+                    ["viewName"] = new { type = "string", description = "Named or standard view (Perspective, Top, Front, Right)." },
+                    ["point"] = numberArray,
+                    ["start"] = numberArray,
+                    ["end"] = numberArray,
+                    ["center"] = numberArray,
+                    ["origin"] = numberArray,
+                    ["normal"] = numberArray,
+                    ["vector"] = numberArray,
+                    ["axis"] = numberArray,
+                    ["cameraLocation"] = numberArray,
+                    ["cameraTarget"] = numberArray,
+                    ["factors"] = numberArray,
+                    ["points"] = new { type = "array", items = new { type = "array", items = new { type = "number" } } },
+                    ["color"] = intArray,
+                    ["width"] = new { type = "number" },
+                    ["depth"] = new { type = "number" },
+                    ["height"] = new { type = "number" },
+                    ["radius"] = new { type = "number" },
+                    ["radius2"] = new { type = "number" },
+                    ["tubeRadius"] = new { type = "number" },
+                    ["radiusX"] = new { type = "number" },
+                    ["radiusY"] = new { type = "number" },
+                    ["startRadius"] = new { type = "number" },
+                    ["endRadius"] = new { type = "number" },
+                    ["distance"] = new { type = "number" },
+                    ["extrudeThickness"] = new { type = "number" },
+                    ["angleDegrees"] = new { type = "number" },
+                    ["startAngleDegrees"] = new { type = "number" },
+                    ["totalAngleDegrees"] = new { type = "number" },
+                    ["turns"] = new { type = "number" },
+                    ["factor"] = new { type = "number" },
+                    ["count"] = new { type = "integer" },
+                    ["sides"] = new { type = "integer" },
+                    ["closed"] = new { type = "boolean" },
+                    ["smooth"] = new { type = "boolean" },
+                    ["centered"] = new { type = "boolean" },
+                    ["capped"] = new { type = "boolean" },
+                    ["inscribed"] = new { type = "boolean" },
+                    ["solid"] = new { type = "boolean" },
+                    ["chamfer"] = new { type = "boolean" },
+                    ["flat"] = new { type = "boolean" },
+                    ["copy"] = new { type = "boolean" },
+                    ["keepCutters"] = new { type = "boolean" },
+                    ["visible"] = new { type = "boolean" },
+                    ["clearFirst"] = new { type = "boolean" },
+                    ["userTextKey"] = new { type = "string" },
+                    ["userTextValue"] = new { type = "string" },
+                    ["pointCount"] = new { type = "integer" },
+                    ["degree"] = new { type = "integer" },
+                    ["tolerance"] = new { type = "number" }
+                },
+                required = new[] { "op" }
+            };
+
+            return JsonSerializer.Serialize(new
+            {
+                type = "object",
+                properties = new Dictionary<string, object>
+                {
+                    ["explanation"] = new
+                    {
+                        type = "string",
+                        description = "Brief explanation of what these Rhino operations build or modify."
+                    },
+                    ["ops"] = new
+                    {
+                        type = "array",
+                        description = "Ordered list of RhinoActionOp objects to execute inside RhinoDoc.",
+                        items = opSchema
+                    }
+                },
+                required = new[] { "ops" }
+            });
+        }
+
+        public static bool TryParseRhinoActionPlanFromToolArgs(
+            string? argsJson,
+            out RhinoActionPlan? plan,
+            out string error)
+        {
+            plan = null;
+            error = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(argsJson))
+            {
+                error = "Arguments JSON is empty.";
+                return false;
+            }
+
+            try
+            {
+                string trimmed = argsJson!.Trim();
+                RhinoActionPlan? parsed = null;
+
+                if (trimmed.StartsWith("[", StringComparison.Ordinal))
+                {
+                    var ops = JsonSerializer.Deserialize<List<RhinoActionOp>>(trimmed, ParseOptions);
+                    parsed = new RhinoActionPlan
+                    {
+                        Ops = ops ?? new List<RhinoActionOp>()
+                    };
+                }
+                else
+                {
+                    using JsonDocument doc = JsonDocument.Parse(trimmed);
+                    JsonElement root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object)
+                    {
+                        error = "Rhino tool arguments must be a JSON object.";
+                        return false;
+                    }
+
+                    // Support both { "ops": [...] } and { "ops_json": "[...]" }
+                    if (!root.TryGetProperty("ops", out _) &&
+                        root.TryGetProperty("ops_json", out JsonElement opsJsonEl) &&
+                        opsJsonEl.ValueKind == JsonValueKind.String)
+                    {
+                        string innerOps = opsJsonEl.GetString() ?? "[]";
+                        var ops = JsonSerializer.Deserialize<List<RhinoActionOp>>(innerOps, ParseOptions);
+                        string expl = root.TryGetProperty("explanation", out JsonElement exEl) && exEl.ValueKind == JsonValueKind.String
+                            ? (exEl.GetString() ?? string.Empty)
+                            : string.Empty;
+                        parsed = new RhinoActionPlan
+                        {
+                            Explanation = expl,
+                            Ops = ops ?? new List<RhinoActionOp>()
+                        };
+                    }
+                    else
+                    {
+                        parsed = JsonSerializer.Deserialize<RhinoActionPlan>(trimmed, ParseOptions);
+                    }
+                }
+
+                if (parsed == null)
+                {
+                    error = "Failed to deserialize RhinoActionPlan.";
+                    return false;
+                }
+
+                RhinoActionValidationResult validation = RhinoActionPlanValidator.Validate(parsed);
+                if (!validation.IsValid)
+                {
+                    error = string.Join("; ", validation.Errors);
+                    return false;
+                }
+
+                plan = parsed;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "Invalid Rhino operation payload: " + ex.Message;
+                return false;
+            }
+        }
+    }
+}

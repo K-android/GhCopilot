@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using GhCopilot.Core.Llm;
 using GhCopilot.Core.Host;
+using GhCopilot.Core.Rhino;
 using Rhino;
 
 namespace GhCopilot.Rhino.Host
@@ -106,7 +107,8 @@ namespace GhCopilot.Rhino.Host
             CancellationToken cancellationToken = default)
         {
             string host = DetectHostType();
-            if (request is null || string.IsNullOrWhiteSpace(request.Prompt))
+            string requestedModeNorm = (request?.Mode ?? string.Empty).Trim().ToLowerInvariant();
+            if (request is null || (requestedModeNorm != "rhino_context" && string.IsNullOrWhiteSpace(request.Prompt)))
             {
                 var emptyErr = new HeadlessPromptResponse
                 {
@@ -116,6 +118,90 @@ namespace GhCopilot.Rhino.Host
                 };
                 emptyErr.Errors.Add("Prompt must not be empty.");
                 return emptyErr;
+            }
+
+            if (requestedModeNorm == "rhino_context")
+            {
+                string ctxJson = "{}";
+                bool hasDoc = false;
+                RhinoApp.InvokeOnUiThread((Action)(() =>
+                {
+                    RhinoDoc? doc = RhinoDoc.ActiveDoc;
+                    hasDoc = doc != null;
+                    GhCopilot.Core.Graph.RhinoViewportSnapshot snap =
+                        GhCopilot.Gh.Canvas.RhinoViewportInspector.InspectActiveDoc(captureImage: false);
+                    string geomHealth = RunQuickRhinoGeometryVerification();
+                    ctxJson = JsonSerializer.Serialize(new
+                    {
+                        ok = snap.HasActiveDocument,
+                        host,
+                        documentName = snap.DocumentName,
+                        modelUnits = snap.ModelUnits,
+                        activeViewName = snap.ActiveViewName,
+                        displayMode = snap.DisplayMode,
+                        totalVisibleObjects = snap.TotalVisibleObjects,
+                        selectedObjectCount = snap.SelectedObjectCount,
+                        visibleLayers = snap.VisibleLayers,
+                        objectCountsByType = snap.ObjectCountsByType,
+                        sceneBoundingBox = snap.SceneBoundingBox,
+                        sampleObjects = snap.SampleObjects,
+                        geometryHealth = geomHealth
+                    });
+                }));
+
+                return new HeadlessPromptResponse
+                {
+                    Status = hasDoc ? "ok" : "error",
+                    Summary = ctxJson,
+                    Explanation = ctxJson,
+                    Host = host
+                };
+            }
+
+            if (requestedModeNorm == "rhino_ops")
+            {
+                if (!RhinoToolSchemaFactory.TryParseRhinoActionPlanFromToolArgs(request.Prompt, out RhinoActionPlan? parsedPlan, out string parseError) || parsedPlan == null)
+                {
+                    var invalidOps = new HeadlessPromptResponse
+                    {
+                        Status = "error",
+                        Summary = parseError,
+                        Host = host
+                    };
+                    invalidOps.Errors.Add(parseError);
+                    return invalidOps;
+                }
+
+                if (CopilotHostRegistry.RhinoBridge is not IActionPlanHost<RhinoActionPlan> actionHost)
+                {
+                    var noHost = new HeadlessPromptResponse
+                    {
+                        Status = "error",
+                        Summary = "Rhino Direct host bridge is unavailable.",
+                        Host = host
+                    };
+                    noHost.Errors.Add(noHost.Summary);
+                    return noHost;
+                }
+
+                ActionPlanExecutionResult execRes = actionHost.Execute(parsedPlan);
+                string geomHealth = RunQuickRhinoGeometryVerification();
+                var opsResp = new HeadlessPromptResponse
+                {
+                    Status = execRes.IsSuccess ? "ok" : "error",
+                    Summary = string.IsNullOrWhiteSpace(execRes.Summary) ? (execRes.IsSuccess ? "Executed Rhino ops." : "Rhino ops failed.") : execRes.Summary,
+                    Explanation = string.IsNullOrWhiteSpace(parsedPlan.Explanation) ? execRes.Summary : parsedPlan.Explanation,
+                    ObjectsCreated = execRes.AffectedCount,
+                    Host = host
+                };
+                opsResp.Errors.AddRange(execRes.Errors);
+                opsResp.Warnings.AddRange(execRes.Warnings);
+                opsResp.Steps.Add($"1. Executed {parsedPlan.Ops.Count} Rhino op(s) directly");
+                if (!string.IsNullOrWhiteSpace(geomHealth))
+                {
+                    opsResp.Steps.Add("2. Verified RhinoDoc geometry: " + geomHealth);
+                }
+                return opsResp;
             }
 
             int timeoutSec = request.TimeoutSeconds > 0 ? Math.Max(15, Math.Min(600, request.TimeoutSeconds)) : 180;

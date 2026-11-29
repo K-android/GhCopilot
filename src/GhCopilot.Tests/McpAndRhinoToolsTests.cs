@@ -1,0 +1,165 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using GhCopilot.Core.Llm;
+using GhCopilot.Core.Mcp;
+using GhCopilot.Core.Rhino;
+using Xunit;
+
+namespace GhCopilot.Tests
+{
+    public sealed class McpAndRhinoToolsTests
+    {
+        [Fact]
+        public void McpServerScope_FiltersRevitRhinoAndBothCorrectly()
+        {
+            Assert.Equal(McpServerScope.Revit, McpServerScope.Normalize("revit"));
+            Assert.Equal(McpServerScope.Revit, McpServerScope.Normalize("Archie"));
+            Assert.Equal(McpServerScope.Rhino, McpServerScope.Normalize("RHINO"));
+            Assert.Equal(McpServerScope.Rhino, McpServerScope.Normalize("Mantis"));
+            Assert.Equal(McpServerScope.Both, McpServerScope.Normalize(""));
+            Assert.Equal(McpServerScope.Both, McpServerScope.Normalize(null));
+
+            Assert.True(McpServerScope.MatchesHost("revit", McpServerScope.Revit));
+            Assert.False(McpServerScope.MatchesHost("revit", McpServerScope.Rhino));
+
+            Assert.True(McpServerScope.MatchesHost("rhino", McpServerScope.Rhino));
+            Assert.False(McpServerScope.MatchesHost("rhino", McpServerScope.Revit));
+
+            Assert.True(McpServerScope.MatchesHost("both", McpServerScope.Revit));
+            Assert.True(McpServerScope.MatchesHost("both", McpServerScope.Rhino));
+            Assert.True(McpServerScope.MatchesHost(null, McpServerScope.Rhino));
+        }
+
+        [Fact]
+        public void ScopedMcpConfigStore_LoadsAndFiltersByHostScope()
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "gh_mcp_scope_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                string cfgPath = Path.Combine(tmpDir, "mcp_servers.json");
+                string json = JsonSerializer.Serialize(new object[]
+                {
+                    new { name = "horizun-revit-mcp", command = "npx", args = new[] { "-y", "horizun-revit-mcp" }, enabled = true, scope = "revit" },
+                    new { name = "rhinoai", command = "uvx", args = new[] { "rhinoai-mcp" }, enabled = true, scope = "rhino" },
+                    new { name = "notion", command = "npx", args = new[] { "-y", "@notion/mcp" }, enabled = true, scope = "both" }
+                });
+                File.WriteAllText(cfgPath, json);
+
+                List<ScopedMcpServerEntry> forMantis = ScopedMcpConfigStore.Load(cfgPath, McpServerScope.Rhino);
+                Assert.Equal(2, forMantis.Count);
+                Assert.Contains(forMantis, s => s.Name == "rhinoai");
+                Assert.Contains(forMantis, s => s.Name == "notion");
+                Assert.DoesNotContain(forMantis, s => s.Name == "horizun-revit-mcp");
+
+                List<ScopedMcpServerEntry> forArchie = ScopedMcpConfigStore.Load(cfgPath, McpServerScope.Revit);
+                Assert.Equal(2, forArchie.Count);
+                Assert.Contains(forArchie, s => s.Name == "horizun-revit-mcp");
+                Assert.Contains(forArchie, s => s.Name == "notion");
+                Assert.DoesNotContain(forArchie, s => s.Name == "rhinoai");
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void RhinoToolSchemaFactory_BuildsGeminiSafeSchemas_AndParsesOps()
+        {
+            List<LlmToolDeclaration> decls = RhinoToolSchemaFactory.BuildToolDeclarations();
+            Assert.Equal(3, decls.Count);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectRhinoScene);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolExecuteRhinoOps);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolFinishWithResponse);
+
+            foreach (LlmToolDeclaration decl in decls)
+            {
+                Assert.DoesNotContain("additionalProperties", decl.ParametersSchemaJson);
+                using JsonDocument doc = JsonDocument.Parse(decl.ParametersSchemaJson);
+                Assert.Equal(JsonValueKind.Object, doc.RootElement.ValueKind);
+                AssertNoEmptyObjectProperties(doc.RootElement);
+            }
+
+            string callArgs = JsonSerializer.Serialize(new
+            {
+                explanation = "Build parametric bay box and array it",
+                ops = new object[]
+                {
+                    new { op = "add_box", origin = new[] { 0.0, 0.0, 0.0 }, width = 5.0, depth = 4.0, height = 3.0, name = "ModuleA" },
+                    new { op = "array_linear", target = "last_created", count = 3, vector = new[] { 6.0, 0.0, 0.0 } }
+                }
+            });
+
+            Assert.True(RhinoToolSchemaFactory.TryParseRhinoActionPlanFromToolArgs(callArgs, out RhinoActionPlan? plan, out string err), err);
+            Assert.NotNull(plan);
+            Assert.Equal(2, plan!.Ops.Count);
+            Assert.Equal("add_box", plan.Ops[0].Op);
+            Assert.Equal("array_linear", plan.Ops[1].Op);
+        }
+
+        [Fact]
+        public void RhinoVerificationEngine_FlagsInvalidGeometryAndPassesCleanSolid()
+        {
+            var plan = new RhinoActionPlan
+            {
+                Ops = new List<RhinoActionOp>
+                {
+                    new RhinoActionOp { Op = "add_box", Origin = new[] { 0.0, 0.0, 0.0 }, Width = 2.0, Depth = 2.0, Height = 2.0 }
+                }
+            };
+
+            RhinoVerificationReport clean = RhinoVerificationEngine.Verify(
+                plan,
+                createdCount: 1,
+                modifiedCount: 0,
+                deletedCount: 0,
+                invalidGeometryCount: 0,
+                openBrepCount: 0);
+            Assert.True(clean.Passed);
+            Assert.Equal("high", clean.Confidence);
+
+            RhinoVerificationReport invalid = RhinoVerificationEngine.Verify(
+                plan,
+                createdCount: 1,
+                modifiedCount: 0,
+                deletedCount: 0,
+                invalidGeometryCount: 2,
+                openBrepCount: 1);
+            Assert.False(invalid.Passed);
+            Assert.Equal("low", invalid.Confidence);
+            Assert.NotEmpty(invalid.Issues);
+        }
+
+        private static void AssertNoEmptyObjectProperties(JsonElement el)
+        {
+            if (el.ValueKind == JsonValueKind.Object)
+            {
+                if (el.TryGetProperty("type", out JsonElement typeEl) &&
+                    typeEl.ValueKind == JsonValueKind.String &&
+                    string.Equals(typeEl.GetString(), "object", StringComparison.OrdinalIgnoreCase))
+                {
+                    Assert.True(el.TryGetProperty("properties", out JsonElement propsEl) && propsEl.ValueKind == JsonValueKind.Object);
+                    Assert.True(propsEl.EnumerateObject().Any(), "Gemini schemas must not have empty OBJECT properties.");
+                }
+
+                foreach (JsonProperty p in el.EnumerateObject())
+                {
+                    AssertNoEmptyObjectProperties(p.Value);
+                }
+            }
+            else if (el.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in el.EnumerateArray())
+                {
+                    AssertNoEmptyObjectProperties(item);
+                }
+            }
+        }
+    }
+}

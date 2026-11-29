@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using GhCopilot.Core.Graph;
 using GhCopilot.Core.Host;
 using GhCopilot.Core.Llm;
+using GhCopilot.Core.Mcp;
 using GhCopilot.Core.Rhino;
 using GhCopilot.Core.Settings;
 using GhCopilot.Gh.Canvas;
@@ -28,6 +29,7 @@ namespace GhCopilot.Rhino.Host
         private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
         private readonly LlmClient _llmClient = new LlmClient();
         private readonly RhinoActionExecutor _executor = new RhinoActionExecutor();
+        private readonly ScopedMcpManager _mcpManager = new ScopedMcpManager();
 
         public ChatSession Session => CopilotHostRegistry.SharedSession;
 
@@ -464,6 +466,22 @@ namespace GhCopilot.Rhino.Host
                 }
 
                 string effectiveUser = ChatPromptBuilder.BuildEffectiveExecutionPrompt(trimmed, Session);
+
+                CopilotGenerationResponse? toolLoopResponse = await TryRunNativeToolLoopAsync(
+                    apiKey!,
+                    settings,
+                    endpoint,
+                    snapshot,
+                    lastCreated,
+                    userText,
+                    effectiveUser,
+                    captureAfterImage,
+                    cancellationToken).ConfigureAwait(false);
+                if (toolLoopResponse != null)
+                {
+                    return toolLoopResponse;
+                }
+
                 JsonElement schema = RhinoActionSchema.Build();
                 string schemaRaw = schema.GetRawText();
                 string system = RhinoPromptBuilder.BuildSystem();
@@ -633,6 +651,420 @@ namespace GhCopilot.Rhino.Host
             {
                 _gate.Release();
             }
+        }
+
+        private async Task<CopilotGenerationResponse?> TryRunNativeToolLoopAsync(
+            string apiKey,
+            AppSettings settings,
+            string? endpoint,
+            RhinoViewportSnapshot beforeSnapshot,
+            IReadOnlyList<string> lastCreated,
+            string userText,
+            string effectiveUser,
+            bool captureAfterImage,
+            CancellationToken cancellationToken)
+        {
+            List<LlmToolDeclaration> nativeTools = RhinoToolSchemaFactory.BuildToolDeclarations();
+            List<LlmToolDeclaration> mcpTools = await _mcpManager
+                .DiscoverToolsAsync(McpServerScope.Rhino, cancellationToken)
+                .ConfigureAwait(false);
+
+            var allTools = new List<LlmToolDeclaration>(nativeTools.Count + mcpTools.Count);
+            allTools.AddRange(nativeTools);
+            allTools.AddRange(mcpTools);
+
+            ReportStage(mcpTools.Count > 0
+                ? $"🔍 Loaded {nativeTools.Count} Mantis tool(s) + {mcpTools.Count} Rhino MCP tool(s)..."
+                : $"🔍 Loaded {nativeTools.Count} Mantis tool(s)...");
+
+            string systemPrompt = BuildNativeToolLoopSystem(mcpTools.Count > 0);
+            string initialPayload = RhinoPromptBuilder.BuildPayload(Session, beforeSnapshot, effectiveUser, lastCreated);
+
+            var messages = new List<LlmToolTurnMessage>
+            {
+                new LlmToolTurnMessage
+                {
+                    Role = "user",
+                    Text = initialPayload
+                }
+            };
+
+            int promptTokens = 0;
+            int responseTokens = 0;
+            long durationMs = 0;
+            int totalCreated = 0;
+            int totalModified = 0;
+            int totalDeleted = 0;
+            int totalAttempts = 0;
+            int repairAttempts = 0;
+            var allWarnings = new List<string>();
+            var allNotes = new List<string>();
+            string? finishedSummary = null;
+            bool anyExecutionAttempted = false;
+            RhinoExecutionResult? lastExecResult = null;
+
+            const int MaxTurns = 6;
+            for (int turn = 1; turn <= MaxTurns; turn++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                totalAttempts = turn;
+                ReportStage($"💭 Step {turn}: Reasoning with {settings.ModelId}...");
+
+                LlmToolTurnResult turnResult;
+                try
+                {
+                    turnResult = await _llmClient.GenerateToolTurnAsync(
+                        apiKey,
+                        settings.ModelId,
+                        systemPrompt,
+                        messages,
+                        allTools,
+                        TimeSpan.FromSeconds(settings.RequestTimeoutSeconds),
+                        cancellationToken,
+                        settings.Provider,
+                        endpoint).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (turn == 1 && !anyExecutionAttempted)
+                {
+                    // Fallback gracefully to legacy JSON structured-output mode if the provider/proxy rejects tools.
+                    PayloadAuditLogger.LogTurnCompletion(
+                        "RhinoToolFallback",
+                        settings.Provider,
+                        settings.ModelId,
+                        settings.SendCanvasData,
+                        systemPrompt,
+                        ex.Message,
+                        0,
+                        0,
+                        0);
+                    ReportStage("↩️ Falling back to structured Rhino JSON mode...");
+                    return null;
+                }
+
+                promptTokens += turnResult.Usage.PromptTokens;
+                responseTokens += turnResult.Usage.ResponseTokens;
+                durationMs += turnResult.Usage.DurationMs;
+
+                messages.Add(new LlmToolTurnMessage
+                {
+                    Role = "assistant",
+                    Text = turnResult.Text,
+                    ToolCalls = turnResult.ToolCalls,
+                    RawProviderPartsJson = turnResult.RawProviderPartsJson
+                });
+
+                if (!turnResult.HasToolCalls)
+                {
+                    finishedSummary = string.IsNullOrWhiteSpace(turnResult.Text)
+                        ? finishedSummary
+                        : turnResult.Text;
+                    break;
+                }
+
+                var toolResults = new List<LlmToolResult>();
+                foreach (LlmToolCall call in turnResult.ToolCalls)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string toolName = (call.Name ?? string.Empty).Trim();
+
+                    if (string.Equals(toolName, RhinoToolSchemaFactory.ToolFinishWithResponse, StringComparison.OrdinalIgnoreCase))
+                    {
+                        finishedSummary = ReadSummaryField(call.ArgumentsJson, turnResult.Text);
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(new { ok = true }),
+                            IsError = false
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolInspectRhinoScene, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ReportStage("🔎 Inspecting live Rhino document & geometry health...");
+                        string inspectJson = await InvokeOnUiAsync(() =>
+                        {
+                            RhinoViewportSnapshot live = RhinoViewportInspector.InspectActiveDoc(captureImage: false);
+                            (int invalidCount, int openBreps, int totalObjs) = MeasureDocGeometryHealth(RhinoDoc.ActiveDoc);
+                            IReadOnlyList<string> createdNow = _executor.DescribeLastCreated(RhinoDoc.ActiveDoc);
+                            return JsonSerializer.Serialize(new
+                            {
+                                ok = live.HasActiveDocument,
+                                documentName = live.DocumentName,
+                                modelUnits = live.ModelUnits,
+                                activeViewName = live.ActiveViewName,
+                                totalObjects = totalObjs,
+                                selectedObjectCount = live.SelectedObjectCount,
+                                invalidGeometryCount = invalidCount,
+                                openBrepCount = openBreps,
+                                visibleLayers = live.VisibleLayers,
+                                lastCreated = createdNow,
+                                sceneBoundingBox = live.SceneBoundingBox
+                            });
+                        }).ConfigureAwait(false);
+
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = inspectJson,
+                            IsError = false
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolExecuteRhinoOps, StringComparison.OrdinalIgnoreCase))
+                    {
+                        anyExecutionAttempted = true;
+                        if (!RhinoToolSchemaFactory.TryParseRhinoActionPlanFromToolArgs(call.ArgumentsJson, out RhinoActionPlan? parsedPlan, out string parseError) || parsedPlan == null)
+                        {
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new { ok = false, error = parseError }),
+                                IsError = true
+                            });
+                            continue;
+                        }
+
+                        if (parsedPlan.Ops.Count == 0)
+                        {
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new { ok = true, created = 0, modified = 0, deleted = 0 }),
+                                IsError = false
+                            });
+                            continue;
+                        }
+
+                        ReportStage($"⚡ Executing {parsedPlan.Ops.Count} Rhino operation(s)...");
+                        (RhinoExecutionResult exec, int invalidCount, int openBreps) = await InvokeOnUiAsync(() =>
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            RhinoDoc doc = RhinoDoc.ActiveDoc ?? throw new InvalidOperationException("Active Rhino document is unavailable.");
+                            RhinoExecutionResult res = _executor.Execute(doc, parsedPlan);
+                            (int inv, int open, _) = MeasureDocGeometryHealth(doc);
+                            return (res, inv, open);
+                        }).ConfigureAwait(false);
+
+                        ReportStage("🛡️ Verifying Rhino geometry...");
+                        RhinoVerificationReport verification = RhinoVerificationEngine.Verify(
+                            parsedPlan,
+                            exec.CreatedCount,
+                            exec.ModifiedCount,
+                            exec.DeletedCount,
+                            invalidCount,
+                            openBreps,
+                            exec.Warnings);
+
+                        if (!verification.Passed && repairAttempts < 2 && exec.MadeDocumentChanges)
+                        {
+                            repairAttempts++;
+                            ReportStage($"🔄 Rolling back & repairing invalid Rhino geometry (attempt {repairAttempts}/2)...");
+                            await InvokeOnUiAsync(() =>
+                            {
+                                RhinoDoc? doc = RhinoDoc.ActiveDoc;
+                                if (doc != null)
+                                {
+                                    _executor.UndoLastTurn(doc);
+                                }
+                                return true;
+                            }).ConfigureAwait(false);
+
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new
+                                {
+                                    ok = false,
+                                    rolledBack = true,
+                                    verification
+                                }),
+                                IsError = true
+                            });
+                            continue;
+                        }
+
+                        lastExecResult = exec;
+                        totalCreated += exec.CreatedCount;
+                        totalModified += exec.ModifiedCount;
+                        totalDeleted += exec.DeletedCount;
+                        if (exec.Warnings.Count > 0) allWarnings.AddRange(exec.Warnings);
+                        if (exec.AppliedNotes.Count > 0) allNotes.AddRange(exec.AppliedNotes);
+
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(new
+                            {
+                                ok = verification.Passed,
+                                created = exec.CreatedCount,
+                                modified = exec.ModifiedCount,
+                                deleted = exec.DeletedCount,
+                                verification,
+                                warnings = exec.Warnings,
+                                notes = exec.AppliedNotes
+                            }),
+                            IsError = !verification.Passed
+                        });
+                    }
+                    else if (toolName.StartsWith("mcp__", StringComparison.Ordinal))
+                    {
+                        anyExecutionAttempted = true;
+                        ReportStage($"🔌 Calling Rhino MCP tool '{toolName}'...");
+                        (bool ok, string mcpResult) = await _mcpManager
+                            .CallToolAsync(toolName, call.ArgumentsJson, cancellationToken)
+                            .ConfigureAwait(false);
+
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = mcpResult,
+                            IsError = !ok
+                        });
+                    }
+                    else
+                    {
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(new { ok = false, error = $"Unknown tool '{toolName}'." }),
+                            IsError = true
+                        });
+                    }
+                }
+
+                messages.Add(new LlmToolTurnMessage
+                {
+                    Role = "tool",
+                    ToolResults = toolResults
+                });
+
+                if (finishedSummary != null)
+                {
+                    break;
+                }
+            }
+
+            RhinoViewportSnapshot afterViewport = await InvokeOnUiAsync(() =>
+                RhinoViewportInspector.InspectActiveDoc(captureImage: captureAfterImage)).ConfigureAwait(false);
+
+            RhinoStateChanged?.Invoke(this, EventArgs.Empty);
+
+            var aggregateExec = new RhinoExecutionResult
+            {
+                CreatedCount = totalCreated,
+                ModifiedCount = totalModified,
+                DeletedCount = totalDeleted,
+                ViewportUpdated = lastExecResult?.ViewportUpdated ?? false
+            };
+
+            string statusLine = (totalCreated + totalModified + totalDeleted) > 0 || aggregateExec.ViewportUpdated
+                ? BuildExecutionStatusLine(aggregateExec)
+                : "Completed Mantis tool workflow.";
+
+            string afterSummary = RhinoViewportSnapshot.BuildDiffSummary(beforeSnapshot, afterViewport);
+            string finalExplanation = !string.IsNullOrWhiteSpace(finishedSummary)
+                ? finishedSummary!
+                : (allNotes.Count > 0 ? statusLine + "\n" + string.Join("\n", allNotes.Take(6)) : statusLine);
+
+            if (totalCreated + totalModified + totalDeleted > 0)
+            {
+                Session.PendingPlanSummary = string.Empty;
+                Session.HasBuiltInCurrentSession = true;
+            }
+            Session.LastExecutedSummary = finalExplanation;
+            Session.LastViewportVerification = afterSummary;
+
+            PayloadAuditLogger.LogTurnCompletion(
+                "RhinoToolLoop",
+                settings.Provider,
+                settings.ModelId,
+                settings.SendCanvasData,
+                systemPrompt,
+                initialPayload,
+                promptTokens,
+                responseTokens,
+                durationMs);
+
+            return FinishTurn(userText, new CopilotGenerationResponse
+            {
+                IsSuccess = true,
+                StatusLine = statusLine,
+                Explanation = finalExplanation,
+                RuntimeMessages = allWarnings,
+                NodeCount = totalCreated + totalModified + totalDeleted,
+                AttemptsUsed = totalAttempts,
+                EstimatedInputTokens = ChatPromptBuilder.EstimateTokens(systemPrompt, initialPayload, null),
+                PromptTokens = promptTokens,
+                ResponseTokens = responseTokens,
+                DurationMs = durationMs,
+                ModelId = settings.ModelId,
+                Provider = settings.Provider,
+                ViewportImageBase64Png = afterViewport.ViewportImageBase64Png,
+                ViewportVerificationSummary = afterSummary
+            });
+        }
+
+        private static string BuildNativeToolLoopSystem(bool hasExternalMcpTools)
+        {
+            string baseDoc = RhinoPromptBuilder.BuildSystem();
+            string mcpHint = hasExternalMcpTools
+                ? "\nYou ALSO have external Rhino-scoped MCP tools (prefixed with 'mcp__') for specialized capabilities; call them whenever helpful."
+                : string.Empty;
+
+            return baseDoc + "\n\nNATIVE TOOL CALLING WORKFLOW:\n" +
+                "- Use 'inspect_rhino_scene' first if you need fresh object/layer/unit details or invalid geometry status.\n" +
+                "- Use 'execute_rhino_ops' to create/modify geometry, transforms, layers, or views in the active Rhino document. " +
+                "Each call runs automatic Rhino geometry verification; if it returns rolledBack=true or verification.passed=false, fix the parameters and retry." +
+                mcpHint + "\n" +
+                "- When done, call 'finish_with_response' with a concise summary for the user (or reply with plain text and no tool calls).";
+        }
+
+        private static string ReadSummaryField(string argsJson, string fallbackText)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(argsJson))
+                {
+                    using JsonDocument doc = JsonDocument.Parse(argsJson);
+                    if (doc.RootElement.TryGetProperty("summary", out JsonElement sEl) &&
+                        sEl.ValueKind == JsonValueKind.String &&
+                        !string.IsNullOrWhiteSpace(sEl.GetString()))
+                    {
+                        return sEl.GetString()!;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return string.IsNullOrWhiteSpace(fallbackText) ? "Completed Rhino request." : fallbackText;
+        }
+
+        private static (int InvalidCount, int OpenBrepCount, int TotalCount) MeasureDocGeometryHealth(RhinoDoc? doc)
+        {
+            if (doc is null) return (0, 0, 0);
+            int invalidCount = 0;
+            int openBreps = 0;
+            int total = 0;
+            foreach (global::Rhino.DocObjects.RhinoObject obj in doc.Objects)
+            {
+                if (obj is null || obj.IsDeleted) continue;
+                total++;
+                if (obj.Geometry != null && !obj.Geometry.IsValid) invalidCount++;
+                if (obj.Geometry is global::Rhino.Geometry.Brep b && !b.IsSolid) openBreps++;
+            }
+            return (invalidCount, openBreps, total);
         }
 
         private static string BuildExecutionStatusLine(RhinoExecutionResult exec)
