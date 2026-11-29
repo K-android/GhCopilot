@@ -39,6 +39,19 @@ namespace GhCopilot.Core.Llm
 
         public IReadOnlyList<ChatMessage> Messages { get; }
         public string Summary { get; private set; } = string.Empty;
+        public bool WasLastTurnCompressed { get; private set; }
+        public long FoldedTurnCount => _foldedTurns;
+
+        public int EstimatedContextTokens
+        {
+            get
+            {
+                int totalChars = Summary?.Length ?? 0;
+                for (int i = 0; i < _messages.Count; i++)
+                    totalChars += _messages[i].Content?.Length ?? 0;
+                return (totalChars + 3) / 4;
+            }
+        }
         public HashSet<Guid> SpawnedNodeIds { get; } = new HashSet<Guid>();
         public List<Guid> LastSpawnedNodeIds { get; } = new List<Guid>();
         /// <summary>Latest validator/runtime diagnostics, not the conversation transcript.</summary>
@@ -77,24 +90,40 @@ namespace GhCopilot.Core.Llm
 
         public void CompleteTurn(string user, string assistant)
         {
+            CompleteTurn(user, assistant, int.MaxValue);
+        }
+
+        public void CompleteTurn(string user, string assistant, int maxContextTokens)
+        {
             if (user is null) throw new ArgumentNullException(nameof(user));
             if (assistant is null) throw new ArgumentNullException(nameof(assistant));
             _messages.Add(new ChatMessage("user", user));
             _messages.Add(new ChatMessage("assistant", assistant));
+            WasLastTurnCompressed = false;
 
-            while (_messages.Count > MaxRecentTurns * 2)
+            int summaryLimit = (maxContextTokens > 0 && maxContextTokens < int.MaxValue)
+                ? Math.Min(MaxSummaryCharacters, Math.Max(400, maxContextTokens))
+                : MaxSummaryCharacters;
+
+            while (_messages.Count > MaxRecentTurns * 2 ||
+                   (maxContextTokens > 0 && maxContextTokens < int.MaxValue && _messages.Count > 2 && EstimatedContextTokens > maxContextTokens))
             {
                 _foldedTurns++;
+                WasLastTurnCompressed = true;
                 _summaryLines.Add("user: " + Excerpt(_messages[0].Content)
                     + " | assistant: " + Excerpt(_messages[1].Content));
                 _messages.RemoveRange(0, 2);
                 string header = "LOSSY SUMMARY (" + _foldedTurns.ToString(CultureInfo.InvariantCulture)
                     + " older turns; excerpts only, earlier excerpts may be omitted):\n";
-                while (header.Length + string.Join("\n", _summaryLines).Length > MaxSummaryCharacters)
+                while (_summaryLines.Count > 1 && header.Length + string.Join("\n", _summaryLines).Length > summaryLimit)
                 {
                     _summaryLines.RemoveAt(0);
                 }
                 Summary = header + string.Join("\n", _summaryLines);
+                if (Summary.Length > summaryLimit)
+                {
+                    Summary = Summary.Substring(0, summaryLimit);
+                }
             }
         }
 
@@ -108,6 +137,7 @@ namespace GhCopilot.Core.Llm
             LastSpawnedNodeIds.Clear();
             LastMessages.Clear();
             Summary = string.Empty;
+            WasLastTurnCompressed = false;
             PendingPlanSummary = string.Empty;
             LastExecutedSummary = string.Empty;
             LastViewportVerification = string.Empty;

@@ -20,6 +20,9 @@ namespace GhCopilot.Core.Settings
         public const int DefaultMaxGraphNodes = 200;
         public const int MinMaxGraphNodes = 10;
         public const int MaxMaxGraphNodes = 500;
+        public const int DefaultMaxContextTokens = 8000;
+        public const int MinMaxContextTokens = 2000;
+        public const int MaxMaxContextTokens = 32000;
 
         private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
         {
@@ -67,6 +70,9 @@ namespace GhCopilot.Core.Settings
 
         [JsonPropertyName("requestTimeoutSeconds")]
         public int RequestTimeoutSeconds { get; set; } = DefaultRequestTimeoutSeconds;
+
+        [JsonPropertyName("maxContextTokens")]
+        public int MaxContextTokens { get; set; } = DefaultMaxContextTokens;
 
         public string? GetEffectiveEndpointUrl()
         {
@@ -148,6 +154,15 @@ namespace GhCopilot.Core.Settings
             else
             {
                 loaded.MaxGraphNodes = Math.Max(MinMaxGraphNodes, Math.Min(MaxMaxGraphNodes, loaded.MaxGraphNodes));
+            }
+
+            if (loaded.MaxContextTokens <= 0)
+            {
+                loaded.MaxContextTokens = DefaultMaxContextTokens;
+            }
+            else
+            {
+                loaded.MaxContextTokens = Math.Max(MinMaxContextTokens, Math.Min(MaxMaxContextTokens, loaded.MaxContextTokens));
             }
 
             if (checkCompanyDefaults && string.IsNullOrWhiteSpace(loaded.CompanyEndpointUrl))

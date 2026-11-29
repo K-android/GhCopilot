@@ -684,7 +684,9 @@ namespace GhCopilot.Rhino.Host
 
         private CopilotGenerationResponse FinishTurn(string user, CopilotGenerationResponse response)
         {
-            Session.CompleteTurn(user, string.IsNullOrWhiteSpace(response.Explanation) ? response.StatusLine : response.Explanation);
+            int maxCtx = AppSettings.DefaultMaxContextTokens;
+            try { maxCtx = AppSettings.Load().MaxContextTokens; } catch { }
+            Session.CompleteTurn(user, string.IsNullOrWhiteSpace(response.Explanation) ? response.StatusLine : response.Explanation, maxCtx);
             Session.LastMessages.Clear();
             Session.LastMessages.AddRange(response.ValidatorWarnings);
             Session.LastMessages.AddRange(response.RuntimeMessages);

@@ -408,6 +408,23 @@ namespace GhCopilot.Tests
             Assert.Throws<ArgumentNullException>(() => ChatPromptBuilder.EstimateTokens("s", null!));
         }
 
+        [Fact]
+        public void CompleteTurn_CompressesOlderTurnsWhenMaxContextTokensExceeded()
+        {
+            var session = new ChatSession();
+            string chunk = new string('A', 1200); // ~300 tokens each -> ~600 tokens per turn
+            session.CompleteTurn("first request " + chunk, "first response " + chunk, maxContextTokens: 800);
+            Assert.False(session.WasLastTurnCompressed);
+            Assert.Equal(2, session.Messages.Count);
+
+            session.CompleteTurn("second request " + chunk, "second response " + chunk, maxContextTokens: 800);
+            Assert.True(session.WasLastTurnCompressed);
+            Assert.Equal(2, session.Messages.Count); // Kept newest turn verbatim, compressed turn 1
+            Assert.Contains("LOSSY SUMMARY", session.Summary);
+            Assert.Contains("first request", session.Summary);
+            Assert.Contains("second request", session.Messages[0].Content);
+        }
+
         private static JsonDocument ParseGraph(string payload)
         {
             string marker = "COMPACT GRAPH JSON:" + Environment.NewLine;
