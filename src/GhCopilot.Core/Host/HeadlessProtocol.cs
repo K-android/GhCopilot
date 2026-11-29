@@ -76,6 +76,9 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("steps")]
         public List<string> Steps { get; set; } = new List<string>();
+
+        [JsonPropertyName("userChoiceJson")]
+        public string? UserChoiceJson { get; set; }
     }
 
     public sealed class HeadlessEndpointInfo

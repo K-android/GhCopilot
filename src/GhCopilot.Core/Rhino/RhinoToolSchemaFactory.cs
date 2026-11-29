@@ -100,6 +100,8 @@ namespace GhCopilot.Core.Rhino
     {
         public const string ToolExecuteRhinoOps = "execute_rhino_ops";
         public const string ToolInspectRhinoScene = "inspect_rhino_scene";
+        public const string ToolInspectRhinoSelection = "inspect_rhino_selection";
+        public const string ToolRunRhinoPython = "run_rhino_python";
         public const string ToolFinishWithResponse = "finish_with_response";
         public const string ToolAskUserOptions = "ask_user_options";
 
@@ -127,6 +129,66 @@ namespace GhCopilot.Core.Rhino
                                 description = "Include sample object names and scene bounding box details."
                             }
                         }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolInspectRhinoSelection,
+                    Description = "Inspect live selected Rhino objects (exact GUIDs, names, types, layers, solid/open Brep status, face/naked-edge counts, bounding boxes, UserText) AND automatically find nearby or intersecting visible objects around the selection with spatial relation tags (e.g. extends_above_selection_z, extends_outside_selection_xy, intersects_selection_bbox). Call this FIRST whenever the user refers to 'this', 'selected', 'protruding', 'walls', 'roof', or existing scene geometry.",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            includeNearby = new
+                            {
+                                type = "boolean",
+                                description = "Include non-selected visible objects overlapping or near the selection bounding box (default true)."
+                            },
+                            margin = new
+                            {
+                                type = "number",
+                                description = "Padding distance (in model units) around the selection bounding box when finding nearby objects (default 0.5)."
+                            },
+                            layerFilter = new
+                            {
+                                type = "string",
+                                description = "Optional case-insensitive substring filter for nearby object layer or name."
+                            },
+                            maxNearby = new
+                            {
+                                type = "integer",
+                                description = "Maximum number of nearby objects to return (default 60, max 120)."
+                            }
+                        }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolRunRhinoPython,
+                    Description = "Execute a validated RhinoCommon Python script directly in the active Rhino document, wrapped in a single undo record with automatic rollback on runtime error or invalid geometry. Variables 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' (scriptcontext with sc.doc=doc) are pre-imported. Use this for complex spatial logic, Brep splitting/trimming against curved or sloped roofs, solid containment tests, capping trimmed walls, or batch per-object RhinoCommon edits where static JSON ops are insufficient. Print concise diagnostics with print(...).",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            code = new
+                            {
+                                type = "string",
+                                description = "IronPython/RhinoCommon script to execute against doc (RhinoDoc.ActiveDoc). Use System.Guid.Parse(...) for exact object GUIDs from inspect_rhino_selection."
+                            },
+                            description = new
+                            {
+                                type = "string",
+                                description = "Short human-readable undo label describing what this script does (e.g. 'Trim protruding walls to roof')."
+                            },
+                            rollbackOnInvalidGeometry = new
+                            {
+                                type = "boolean",
+                                description = "Automatically undo if the script introduces new invalid Rhino geometry (default true)."
+                            }
+                        },
+                        required = new[] { "code" }
                     })
                 },
                 new LlmToolDeclaration

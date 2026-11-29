@@ -26,6 +26,7 @@ namespace GhCopilot.Core.Host
         public string? ViewportImageBase64Png { get; set; }
         public string ViewportVerificationSummary { get; set; } = string.Empty;
         public bool IsPlanProposal { get; set; }
+        public string? UserChoiceJson { get; set; }
     }
 
     /// <summary>

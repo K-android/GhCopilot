@@ -559,7 +559,9 @@ namespace GhCopilot.Rhino.Host
         {
             var result = new HeadlessPromptResponse
             {
-                Status = resp.IsSuccess ? "ok" : "error",
+                Status = !string.IsNullOrWhiteSpace(resp.UserChoiceJson)
+                    ? "user_choices"
+                    : (resp.IsSuccess ? "ok" : "error"),
                 Summary = resp.StatusLine ?? string.Empty,
                 Explanation = resp.Explanation ?? string.Empty,
                 ObjectsCreated = resp.NodeCount,
@@ -569,7 +571,8 @@ namespace GhCopilot.Rhino.Host
                 DurationMs = resp.DurationMs,
                 ModelId = resp.ModelId ?? string.Empty,
                 Provider = resp.Provider ?? string.Empty,
-                Host = host
+                Host = host,
+                UserChoiceJson = resp.UserChoiceJson
             };
 
             if (!resp.IsSuccess && !string.IsNullOrWhiteSpace(resp.StatusLine))

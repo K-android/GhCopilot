@@ -73,7 +73,7 @@ namespace GhCopilot.Tests
         public void RhinoToolSchemaFactory_BuildsGeminiSafeSchemas_AndParsesOps()
         {
             List<LlmToolDeclaration> decls = RhinoToolSchemaFactory.BuildToolDeclarations();
-            Assert.Equal(4, decls.Count);
+            Assert.Equal(6, decls.Count);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectRhinoScene);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolExecuteRhinoOps);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolFinishWithResponse);
@@ -135,6 +135,59 @@ namespace GhCopilot.Tests
             Assert.False(invalid.Passed);
             Assert.Equal("low", invalid.Confidence);
             Assert.NotEmpty(invalid.Issues);
+        }
+
+        [Fact]
+        public void RhinoToolSchemaFactory_IncludesSelectionInspectorAndPythonRunner()
+        {
+            var tools = RhinoToolSchemaFactory.BuildToolDeclarations();
+            Assert.Contains(tools, t => t.Name == RhinoToolSchemaFactory.ToolInspectRhinoSelection);
+            Assert.Contains(tools, t => t.Name == RhinoToolSchemaFactory.ToolRunRhinoPython);
+
+            foreach (var tool in tools)
+            {
+                Assert.DoesNotContain("additionalProperties", tool.ParametersSchemaJson, StringComparison.OrdinalIgnoreCase);
+                using var doc = JsonDocument.Parse(tool.ParametersSchemaJson);
+                AssertNoEmptyObjectProperties(doc.RootElement);
+            }
+        }
+
+        [Fact]
+        public void RhinoSpatialMath_DetectsProtrudingWallAboveAndOutsideRoof()
+        {
+            var roofBox = new RhinoSpatialMath.Box3(0, 0, 3.0, 10, 10, 4.0);
+            var protrudingWall = new RhinoSpatialMath.Box3(2, 2, 0.0, 12, 3, 5.5);
+
+            var rels = RhinoSpatialMath.ClassifySpatialRelations(roofBox, protrudingWall, 0.01);
+            Assert.Contains("intersects_selection_bbox", rels);
+            Assert.Contains("overlaps_selection_xy", rels);
+            Assert.Contains("extends_above_selection_z", rels);
+            Assert.Contains("extends_outside_selection_xy", rels);
+            Assert.DoesNotContain("contained_in_selection_bbox", rels);
+
+            var containedBox = new RhinoSpatialMath.Box3(1, 1, 3.1, 2, 2, 3.9);
+            var containedRels = RhinoSpatialMath.ClassifySpatialRelations(roofBox, containedBox, 0.01);
+            Assert.Contains("contained_in_selection_bbox", containedRels);
+        }
+
+        [Fact]
+        public void RhinoPythonSafetyValidator_AllowsRhinoCommonAndBlocksDangerousApis()
+        {
+            string safeScript = """
+                import System
+                roof = doc.Objects.FindId(System.Guid.Parse("11111111-1111-1111-1111-111111111111"))
+                brep = roof.Geometry.ToBrep()
+                print("Faces:", brep.Faces.Count)
+                """;
+            var safeRes = RhinoPythonSafetyValidator.Validate(safeScript);
+            Assert.True(safeRes.IsAllowed);
+            Assert.Empty(safeRes.BlockedReasons);
+
+            Assert.False(RhinoPythonSafetyValidator.Validate("import subprocess\nsubprocess.Popen('cmd')").IsAllowed);
+            Assert.False(RhinoPythonSafetyValidator.Validate("import os\nos.system('del *')").IsAllowed);
+            Assert.False(RhinoPythonSafetyValidator.Validate("System.IO.File.Delete('test.3dm')").IsAllowed);
+            Assert.False(RhinoPythonSafetyValidator.Validate("eval('1+1')").IsAllowed);
+            Assert.False(RhinoPythonSafetyValidator.Validate("open('foo.txt', 'w').write('x')").IsAllowed);
         }
 
         private static void AssertNoEmptyObjectProperties(JsonElement el)

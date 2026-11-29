@@ -739,10 +739,11 @@ namespace GhCopilot.Rhino.Host
             var allWarnings = new List<string>();
             var allNotes = new List<string>();
             string? finishedSummary = null;
+            string? userChoiceJson = null;
             bool anyExecutionAttempted = false;
             RhinoExecutionResult? lastExecResult = null;
 
-            const int MaxTurns = 10;
+            const int MaxTurns = 12;
             for (int turn = 1; turn <= MaxTurns; turn++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -823,6 +824,7 @@ namespace GhCopilot.Rhino.Host
                     }
                     else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolAskUserOptions, StringComparison.OrdinalIgnoreCase))
                     {
+                        userChoiceJson = call.ArgumentsJson;
                         finishedSummary = FormatUserOptionsAsMarkdown(call.ArgumentsJson, turnResult.Text);
                         toolResults.Add(new LlmToolResult
                         {
@@ -830,6 +832,142 @@ namespace GhCopilot.Rhino.Host
                             ToolName = toolName,
                             ResultJson = JsonSerializer.Serialize(new { ok = true }),
                             IsError = false
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolInspectRhinoSelection, StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool includeNearby = true;
+                        double margin = 0.5;
+                        string? layerFilter = null;
+                        int maxNearby = 60;
+
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                            {
+                                using JsonDocument argsDoc = JsonDocument.Parse(call.ArgumentsJson);
+                                JsonElement root = argsDoc.RootElement;
+                                if (root.TryGetProperty("includeNearby", out JsonElement incEl) &&
+                                    (incEl.ValueKind == JsonValueKind.True || incEl.ValueKind == JsonValueKind.False))
+                                {
+                                    includeNearby = incEl.GetBoolean();
+                                }
+                                if (root.TryGetProperty("margin", out JsonElement mEl) && mEl.TryGetDouble(out double parsedMargin))
+                                {
+                                    margin = parsedMargin;
+                                }
+                                if (root.TryGetProperty("layerFilter", out JsonElement lfEl) && lfEl.ValueKind == JsonValueKind.String)
+                                {
+                                    layerFilter = lfEl.GetString();
+                                }
+                                if (root.TryGetProperty("maxNearby", out JsonElement mnEl) && mnEl.TryGetInt32(out int parsedMax))
+                                {
+                                    maxNearby = parsedMax;
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // Use defaults if optional arguments fail to parse.
+                        }
+
+                        ReportStage("🔎 Inspecting selected Rhino geometry & nearby intersecting objects...");
+                        string selJson = await InvokeOnUiAsync(() =>
+                            RhinoSpatialInspector.InspectSelectionAndNearbyJson(
+                                RhinoDoc.ActiveDoc,
+                                includeNearby,
+                                margin,
+                                layerFilter,
+                                maxNearby)).ConfigureAwait(false);
+
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = selJson,
+                            IsError = false
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolRunRhinoPython, StringComparison.OrdinalIgnoreCase))
+                    {
+                        anyExecutionAttempted = true;
+                        string code = string.Empty;
+                        string description = "RhinoCommon geometry edit";
+                        bool rollbackOnInvalid = true;
+
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                            {
+                                using JsonDocument argsDoc = JsonDocument.Parse(call.ArgumentsJson);
+                                JsonElement root = argsDoc.RootElement;
+                                if (root.TryGetProperty("code", out JsonElement codeEl) && codeEl.ValueKind == JsonValueKind.String)
+                                {
+                                    code = codeEl.GetString() ?? string.Empty;
+                                }
+                                if (root.TryGetProperty("description", out JsonElement descEl) && descEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(descEl.GetString()))
+                                {
+                                    description = descEl.GetString()!;
+                                }
+                                if (root.TryGetProperty("rollbackOnInvalidGeometry", out JsonElement rbEl) &&
+                                    (rbEl.ValueKind == JsonValueKind.True || rbEl.ValueKind == JsonValueKind.False))
+                                {
+                                    rollbackOnInvalid = rbEl.GetBoolean();
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new { ok = false, error = "Invalid run_rhino_python arguments: " + ex.Message }),
+                                IsError = true
+                            });
+                            continue;
+                        }
+
+                        ReportStage($"🐍 Running RhinoCommon script: {description}...");
+                        RhinoPythonRunResult pyRes = await InvokeOnUiAsync(() =>
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            return RhinoPythonScriptRunner.Execute(RhinoDoc.ActiveDoc, code, description, rollbackOnInvalid);
+                        }).ConfigureAwait(false);
+
+                        if (pyRes.Ok)
+                        {
+                            totalCreated += pyRes.CreatedCount;
+                            totalModified += pyRes.ModifiedCount;
+                            totalDeleted += pyRes.DeletedCount;
+                            if (!string.IsNullOrWhiteSpace(description))
+                            {
+                                allNotes.Add($"{description} (created={pyRes.CreatedCount}, modified={pyRes.ModifiedCount}, deleted={pyRes.DeletedCount})");
+                            }
+                        }
+                        else if (!string.IsNullOrWhiteSpace(pyRes.Error))
+                        {
+                            allWarnings.Add("Python script error: " + pyRes.Error);
+                        }
+
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(new
+                            {
+                                ok = pyRes.Ok,
+                                rolledBack = pyRes.RolledBack,
+                                error = pyRes.Error,
+                                stdout = pyRes.Stdout,
+                                created = pyRes.CreatedCount,
+                                modified = pyRes.ModifiedCount,
+                                deleted = pyRes.DeletedCount,
+                                createdIds = pyRes.CreatedIds.Take(40).Select(id => id.ToString()).ToList(),
+                                invalidGeometryCount = pyRes.InvalidGeometryCount,
+                                openBrepCount = pyRes.OpenBrepCount
+                            }),
+                            IsError = !pyRes.Ok
                         });
                     }
                     else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolInspectRhinoScene, StringComparison.OrdinalIgnoreCase))
@@ -1060,7 +1198,8 @@ namespace GhCopilot.Rhino.Host
                 ModelId = settings.ModelId,
                 Provider = settings.Provider,
                 ViewportImageBase64Png = afterViewport.ViewportImageBase64Png,
-                ViewportVerificationSummary = afterSummary
+                ViewportVerificationSummary = afterSummary,
+                UserChoiceJson = userChoiceJson
             });
         }
 
@@ -1071,12 +1210,15 @@ namespace GhCopilot.Rhino.Host
                 ? "\nYou ALSO have external Rhino-scoped MCP tools (prefixed with 'mcp__') for specialized capabilities; call them whenever helpful."
                 : string.Empty;
 
-            return baseDoc + "\n\nNATIVE TOOL CALLING WORKFLOW:\n" +
-                "- Use 'inspect_rhino_scene' first if you need fresh object/layer/unit details or invalid geometry status.\n" +
-                "- Use 'execute_rhino_ops' to create/modify geometry, transforms, layers, or views in the active Rhino document. " +
-                "Each call runs automatic Rhino geometry verification; if it returns rolledBack=true or verification.passed=false, fix the parameters and retry — or if truly infeasible, call 'ask_user_options' with exact diagnosis and 2-4 numbered choices." +
+            return baseDoc + "\n\nNATIVE TOOL CALLING WORKFLOW (GROUND -> PLAN -> EXECUTE -> VERIFY):\n" +
+                "1. GROUND FIRST (NEVER GUESS): Whenever the user mentions existing geometry ('this roof', 'these walls', 'selected', 'protruding', 'trim', 'cut', 'fix', 'align', or attaches a screenshot), call 'inspect_rhino_selection' FIRST. It returns exact selected GUIDs, solid/open Brep status, layers, bounding boxes, AND nearby/overlapping objects with spatial relation tags (extends_above_selection_z, extends_outside_selection_xy, intersects_selection_bbox). Use 'inspect_rhino_scene' for broader document metadata.\n" +
+                "2. DISAMBIGUATE ONLY WHEN GENUINELY AMBIGUOUS: If the prompt has 2+ materially different geometric interpretations (e.g., trim walls only below a sloped roof surface vs. also clip outside the roof plan footprint, or nothing is selected when the user said 'this selected roof'), call 'ask_user_options' with your measured diagnosis and 2-4 crisp numbered choices (1..N + Other). If the intent is clear from selection + prompt + image, proceed directly without unnecessary back-and-forth.\n" +
+                "3. PICK THE RIGHT EXECUTION TOOL:\n" +
+                "   - Use 'execute_rhino_ops' for clean primitives, simple transforms, layers, naming, colors, and viewport operations.\n" +
+                "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), and print concise counts/diagnostics.\n" +
+                "4. VERIFY & SELF-REPAIR AUTONOMOUSLY: Inspect the returned created/modified/deleted counts, stdout, and invalidGeometryCount/openBrepCount. If a split/boolean produced 0 changes, threw an exception, or rolled back, diagnose WHY (e.g., tolerance, open Brep vs solid, cutter not extending past wall bounds, Extrusion needing .ToBrep()), fix your approach, and retry autonomously. Never stop mid-task expecting the user to type 'continue'." +
                 mcpHint + "\n" +
-                "- Never stop mid-task expecting the user to say 'continue'. Complete all verified modeling steps, then call 'finish_with_response' with a concise summary (or 'ask_user_options' if a user choice is needed).";
+                "5. FINISH CLEANLY: Once verified, call 'finish_with_response' with a concise summary of what was inspected, modified, and verified (or 'ask_user_options' if a user decision is needed).";
         }
 
         private static string FormatUserOptionsAsMarkdown(string argsJson, string fallbackText)
