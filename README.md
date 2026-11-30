@@ -6,14 +6,14 @@ A standalone hybrid **Rhino 8 / 9 + Grasshopper 1 & 2 + Rhino.Inside.Revit** AI 
 
 ## Key Capabilities
 
-### 1. Direct Rhino 8 Mode (No Grasshopper Required)
-Create, deform, boolean, organize, and render native Rhino 8 geometry directly via `RhinoDoc` in a single native Rhino `Ctrl+Z` undo transaction (up to **250 operations per turn** across **55 operations**):
+### 1. Direct Rhino 8 / 9 Mode (No Grasshopper Required)
+Create, deform, boolean, inspect, visualize, and verify native Rhino geometry directly via `RhinoDoc` in a single native Rhino `Ctrl+Z` undo transaction (up to **250 operations per turn** across **55 typed operations** plus sandboxed **`run_rhino_python`**):
 - **Curves & Profiles**: `add_point`, `add_line`, `add_arc` (3-point or center/radius/sweep), `add_circle`, `add_ellipse`, `add_polygon` (3–128 sides), `add_rectangle`, `add_polyline` (polylines & smooth NURBS curves), `add_helix` (cylindrical & conical spirals), `offset_curve`.
 - **Surfaces, Solids, Sweeps & Shells**: `add_box`, `add_sphere`, `add_cylinder`, `add_cone`, `add_torus`, `extrude`, `loft`, `revolve`, `sweep1`, `pipe` (uniform or tapered), `planar_srf` (with inner holes), `cap_planar_holes`, `offset_surface`.
 - **Booleans, Fillets & Contour Slicing**: `boolean_union`, `boolean_difference`, `boolean_intersection`, `fillet_edges` (fillet or chamfer), `contour_slice` (contour curves or extruded floor slabs/ribs).
 - **Transforms, Space Morphs & Arrays**: `move`, `rotate`, `scale`, `mirror`, `twist`, `taper`, `copy`, `array_linear`, `array_polar` (up to 500 instances), `delete`.
-- **Geometry Healing, Analysis & BIM Metadata**: `join_breps`, `flip_normals`, `rebuild_curve`, `set_user_text`, `analyze_geometry`, `check_intersections`.
-- **Layers, Attributes & Viewport**: `create_layer` (nested `Parent::Child`), `set_layer`, `set_color`, `rename`, `select`, `hide`, `show`, `set_display_mode`, `zoom`, `set_view`, `set_camera`.
+- **Spatial Inspection, Healing, Analysis & BIM Round-Trip**: Live spatial telemetry (`BoundingBox`, solid/open Brep closure, naked-edge counts, selection summary), `join_breps`, `flip_normals`, `rebuild_curve`, `set_user_text`, `analyze_geometry`, `check_intersections`, sandboxed `run_rhino_python`, and `inspect_bim_sync_state` (`BIMCommandCenter_*` UserText round-trip tracking with Revit).
+- **Layers, Visual Verification & 3D Diff Preview**: `create_layer` (nested `Parent::Child`), `set_layer`, `set_color`, `rename`, `select`, `hide`, `show`, `set_display_mode`, `zoom`, `set_view`, `set_camera`, **`capture_rhino_viewport`** (live multimodal PNG capture returned to the reasoning loop + chat card), and non-destructive **`RhinoDiffPreviewConduit`** 3D viewport previews (emerald new geometry / translucent red replaced geometry with **Keep / Revert** UI).
 
 ### 2. Grasshopper & Third-Party Plugin Component-First Wiring
 - **Component-First Policy**: Prioritizes `[COMPANY]` clusters/user objects, native Grasshopper components, installed third-party plugins (**LunchBox**, **Pufferfish**, **Weaverbird**, **Human**, **Elefront**, **Kangaroo**, **Karamba**, etc.), and **Rhino.Inside.Revit** (`Revit>*`) components instead of falling back to Python scripts. Python 3 `script` generation is omitted from the initial schema unless you explicitly ask for Python.
@@ -48,11 +48,11 @@ See [docs/INSTALL.md](docs/INSTALL.md) and [docs/CHAT.md](docs/CHAT.md) for full
 
 ## Solution Architecture
 
-- `src/GhCopilot.Core/` (`Copilot.Core.csproj` → `Copilot.Core.dll`, targeting `net8.0;net7.0;net48`, shared by both **GH Copilot** and **BIM Command Center**): Zero Rhino/Grasshopper dependencies — `IndexStore`, `Retriever` (BM25 + plugin/Revit/company boosting), `CompanyLibraryScanner`, `GraphSpec`, `GraphPatch`, `TypeCompat`, `GraphValidator`, `SchemaBuilder`, `PromptBuilder`, `ChatPromptBuilder`, `RhinoActionPlan`, `RhinoPromptBuilder`, `IActionPlan`, `HeadlessProtocol`, `LlmClient` (multimodal Gemini/Claude/OpenAI with token/duration tracking), `RepairLoop`, `SecretStore` (DPAPI), `SharedCopilotPaths`, `AppSettings`, `PayloadAuditLogger`.
-- `src/GhCopilot.Rhino/` (`net48;net7.0-windows;net8.0-windows` → `.rhp`, Rhino 7/8/9): Native Rhino `PlugIn` (`LoadTime.AtStartup`), `GhCopilot` command, `GhCopilotHeadlessCommand`, `HeadlessBridgeServer` (routing Rhino Direct, GH1, and GH2), `RhinoHostBridge`, `RhinoActionExecutor`, and dockable `CopilotDockPanel`.
+- `src/GhCopilot.Core/` (`Copilot.Core.csproj` → `Copilot.Core.dll`, targeting `net8.0;net7.0;net48`, shared by both **GH Copilot** and **BIM Command Center**): Zero Rhino/Grasshopper dependencies — `IndexStore`, `Retriever` (BM25 + plugin/Revit/company boosting), `CompanyLibraryScanner`, `RhinoKnowledgePack` (18 built-in Rhino/GH starter skills), `BimRoundTripMetadata`, `BuiltInEvalSuite` (24-case regression suite across Rhino & Revit), `GraphSpec`, `GraphPatch`, `TypeCompat`, `GraphValidator`, `SchemaBuilder`, `PromptBuilder`, `ChatPromptBuilder`, `RhinoActionPlan`, `RhinoPromptBuilder`, `IActionPlan`, `HeadlessProtocol`, `LlmClient` (multimodal Gemini/Claude/OpenAI with inline tool-result viewport images, native PDF document/inlineData support, and token/duration tracking), `RepairLoop`, `SecretStore` (DPAPI), `SharedCopilotPaths`, `AppSettings`, `PayloadAuditLogger`.
+- `src/GhCopilot.Rhino/` (`net48;net7.0-windows;net8.0-windows` → `.rhp`, Rhino 7/8/9): Native Rhino `PlugIn` (`LoadTime.AtStartup`), `GhCopilot` command, `GhCopilotHeadlessCommand`, `HeadlessBridgeServer` (routing Rhino Direct, GH1, and GH2), `RhinoHostBridge`, `RhinoActionExecutor`, `RhinoDiffPreviewConduit` (3D Keep/Revert overlay), and dockable `CopilotDockPanel`.
 - `src/GhCopilot.Gh/` (`net48;net7.0-windows;net8.0-windows` → `.gha`): Grasshopper 1 adapter (`GH_AssemblyInfo`, `GH_AssemblyPriority`, `ProxyScanner`, `ParamHydrator`, `UserObjectFolderLoader`, `GrasshopperHostBridge`, `ChatTurnTransaction`, `CanvasSpawner`, `WireConnector`, `GroupPreview`, `CanvasSerializer`, `RhinoViewportInspector`, `PythonScriptSpawner`, and `Eto.Forms` UI).
 - `src/GhCopilot.Gh2/` (`net8.0-windows` → `.rhp` for Rhino 9 / .NET 10): Native Grasshopper 2 adapter (`Gh2CopilotPlugin`, `Gh2ProxyScanner`, `Gh2CanvasSerializer`, `Gh2CanvasSpawner`, `Grasshopper2HostBridge`) consuming `Grasshopper2.dll` (`9.0.x`) and shared `Copilot.Core`.
-- `src/GhCopilot.Tests/` (`xunit`): Automated unit tests (`dotnet test`, 224 passing tests).
+- `src/GhCopilot.Tests/` (`xunit`): Automated unit tests (`dotnet test`, 240 passing tests).
 - `tools/`: `deploy.ps1`, `build-yak.ps1`, `build-installer.ps1`, `UiSmokeTest/`, and `Installer/`.
 - `docs/`: [CHAT.md](docs/CHAT.md), [INSTALL.md](docs/INSTALL.md), [EVALS.md](docs/EVALS.md), and [OPEN_QUESTIONS.md](docs/OPEN_QUESTIONS.md).
 
