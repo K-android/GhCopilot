@@ -183,21 +183,36 @@ namespace GhCopilot.Rhino.Host
             bool? isSolid = null;
             int? faceCount = null;
             int? nakedEdgeCount = null;
+            int? nonManifoldEdgeCount = null;
+            int? shortEdgeCount = null;
+
+            double shortEdgeThreshold = 0.0008 * RhinoMath.UnitScale(UnitSystem.Meters, obj.Document?.ModelUnitSystem ?? UnitSystem.Meters);
+            if (shortEdgeThreshold <= 0) shortEdgeThreshold = 0.0008;
 
             if (geom is Brep brep)
             {
                 isSolid = brep.IsSolid;
                 faceCount = brep.Faces.Count;
                 nakedEdgeCount = brep.Edges.Count(e => e.Valence == EdgeAdjacency.Naked);
+                nonManifoldEdgeCount = brep.Edges.Count(e => e.Valence == EdgeAdjacency.NonManifold);
+                shortEdgeCount = brep.Edges.Count(e => e.GetLength() < shortEdgeThreshold);
             }
             else if (geom is Extrusion ext)
             {
                 isSolid = ext.IsSolid;
+                using Brep? extBrep = ext.ToBrep(true);
+                if (extBrep != null)
+                {
+                    faceCount = extBrep.Faces.Count;
+                    nakedEdgeCount = extBrep.Edges.Count(e => e.Valence == EdgeAdjacency.Naked);
+                    nonManifoldEdgeCount = extBrep.Edges.Count(e => e.Valence == EdgeAdjacency.NonManifold);
+                }
             }
             else if (geom is Mesh mesh)
             {
                 isSolid = mesh.IsClosed;
                 faceCount = mesh.Faces.Count;
+                nakedEdgeCount = mesh.GetNakedEdges()?.Length ?? 0;
             }
 
             Dictionary<string, string>? userText = null;
@@ -226,6 +241,8 @@ namespace GhCopilot.Rhino.Host
                 isSolid,
                 faceCount,
                 nakedEdgeCount,
+                nonManifoldEdgeCount,
+                shortEdgeCount,
                 bboxMin = box.IsValid ? new[] { Round3(box.Min.X), Round3(box.Min.Y), Round3(box.Min.Z) } : null,
                 bboxMax = box.IsValid ? new[] { Round3(box.Max.X), Round3(box.Max.Y), Round3(box.Max.Z) } : null,
                 bboxSize = box.IsValid ? new[] { Round3(box.Diagonal.X), Round3(box.Diagonal.Y), Round3(box.Diagonal.Z) } : null,

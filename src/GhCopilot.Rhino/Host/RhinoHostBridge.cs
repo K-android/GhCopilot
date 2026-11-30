@@ -403,7 +403,13 @@ namespace GhCopilot.Rhino.Host
                 bool approvingPendingPlan = !string.IsNullOrWhiteSpace(Session.PendingPlanSummary) &&
                                             ChatPromptBuilder.IsApprovalOrBuildConfirmation(trimmed);
 
-                if (!approvingPendingPlan && ChatPromptBuilder.IsConversationalOnlyPrompt(trimmed))
+                bool referencesLiveModelOrSelection = snapshot.SelectedObjectCount > 0 ||
+                    System.Text.RegularExpressions.Regex.IsMatch(
+                        trimmed,
+                        @"\b(?:select(?:ed|ion)?|model|solid|brep|polysurface|surface|mesh|wall|walls|roof|layer|layers|object|objects|edge|edges|naked|manifold|revit|directshape|read|see|inspect|check|diagnos|reject|why|geometry|bounds|viewport|screen|block)\b",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+                if (!approvingPendingPlan && !referencesLiveModelOrSelection && ChatPromptBuilder.IsConversationalOnlyPrompt(trimmed))
                 {
                     string convSystem = RhinoPromptBuilder.BuildConversationalSystem();
                     string convPayload = RhinoPromptBuilder.BuildPayload(Session, snapshot, trimmed, lastCreated);
