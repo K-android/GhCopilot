@@ -29,6 +29,19 @@ namespace GhCopilot.Core.Host
         public string? UserChoiceJson { get; set; }
         public bool HasDiffPreview { get; set; }
         public string DiffPreviewSummary { get; set; } = string.Empty;
+        public string BackupFilePath { get; set; } = string.Empty;
+        public List<string> SavedFilePaths { get; set; } = new List<string>();
+        public string DryRunSummary { get; set; } = string.Empty;
+    }
+
+    /// <summary>
+    /// Optional capability interface for Grasshopper file backups, saving .gh/.ghx files, and opening .gh/.ghx files.
+    /// </summary>
+    public interface IGrasshopperFileBridge
+    {
+        bool TryBackupActiveDocument(out string backupPath);
+        bool TrySaveActiveDocument(string? requestedPath, bool overwrite, out string savedPath, out string error);
+        bool TryOpenDocument(string filePath, out string status, out string error);
     }
 
     /// <summary>

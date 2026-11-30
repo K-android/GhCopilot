@@ -715,6 +715,106 @@ namespace GhCopilot.Tests
             Assert.True(validation.IsValid, string.Join("; ", validation.Errors));
         }
 
+        [Fact]
+        public void LocalWorkspaceSafetyStore_ResolvesSafePathsVersionsCollisionsAndPrunesBackups()
+        {
+            string tmpRoot = Path.Combine(Path.GetTempPath(), "SafetyStoreTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpRoot);
+            try
+            {
+                // 1. Auto-versioning when overwrite=false
+                string first = Path.Combine(tmpRoot, "canopy_panel.3dm");
+                File.WriteAllText(first, "dummy3dm");
+                string next = LocalWorkspaceSafetyStore.ResolveSafeOutputPath(
+                    first,
+                    "rhino",
+                    ".3dm",
+                    "Canopy",
+                    overwrite: false,
+                    extraAllowedRoot: tmpRoot);
+                Assert.EndsWith("canopy_panel_v2.3dm", next, StringComparison.OrdinalIgnoreCase);
+
+                string over = LocalWorkspaceSafetyStore.ResolveSafeOutputPath(
+                    first,
+                    "rhino",
+                    ".3dm",
+                    "Canopy",
+                    overwrite: true,
+                    extraAllowedRoot: tmpRoot);
+                Assert.Equal(Path.GetFullPath(first), Path.GetFullPath(over));
+
+                // 2. Blocks writing inside protected Windows directory
+                string blocked = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "blocked_test.3dm");
+                Assert.Throws<InvalidOperationException>(() =>
+                    LocalWorkspaceSafetyStore.ResolveSafeOutputPath(blocked, "rhino", ".3dm", "Blocked", overwrite: true));
+
+                // 3. Python script saving adds UTF-8 header and keeps code intact
+                string pyReq = Path.Combine(tmpRoot, "facade_grid.py");
+                string savedPy = LocalWorkspaceSafetyStore.SavePythonScript(
+                    "print('hello rhino')",
+                    pyReq,
+                    "rhino",
+                    "Test grid script",
+                    overwrite: true,
+                    extraAllowedRoot: tmpRoot);
+                Assert.True(File.Exists(savedPy));
+                string pyContent = File.ReadAllText(savedPy, Encoding.UTF8);
+                Assert.Contains("# Purpose: Test grid script", pyContent);
+                Assert.Contains("print('hello rhino')", pyContent);
+
+                // 4. Rolling backup creation + pruning
+                string bkpDir = Path.Combine(tmpRoot, "backups");
+                Directory.CreateDirectory(bkpDir);
+                for (int i = 0; i < 4; i++)
+                {
+                    string f = Path.Combine(bkpDir, $"bkp_{i}.gh");
+                    File.WriteAllText(f, "gh-" + i);
+                    File.SetLastWriteTimeUtc(f, DateTime.UtcNow.AddMinutes(-10 + i));
+                }
+                LocalWorkspaceSafetyStore.PruneOldBackups(bkpDir, maxRetained: 2);
+                Assert.Equal(2, Directory.GetFiles(bkpDir).Length);
+            }
+            finally
+            {
+                if (Directory.Exists(tmpRoot))
+                    Directory.Delete(tmpRoot, true);
+            }
+        }
+
+        [Fact]
+        public void RhinoActionPlanValidator_ValidatesLocalFileAndPythonScriptOps()
+        {
+            var validPlan = new RhinoActionPlan
+            {
+                Explanation = "Author local .3dm, .gh, and .py files.",
+                Ops = new List<RhinoActionOp>
+                {
+                    new RhinoActionOp { Op = "export_to_3dm", Target = "all", FilePath = "module_export.3dm", Overwrite = false },
+                    new RhinoActionOp { Op = "import_3dm", FilePath = "module_export.3dm" },
+                    new RhinoActionOp { Op = "save_python_script", FilePath = "diagrid_gen.py", Code = "import rhinoscriptsyntax as rs\n", Description = "Diagrid helper" },
+                    new RhinoActionOp { Op = "save_gh_file", FilePath = "truss_definition.gh" },
+                    new RhinoActionOp { Op = "open_gh_file", FilePath = "truss_definition.gh" }
+                }
+            };
+
+            RhinoActionValidationResult okRes = RhinoActionPlanValidator.Validate(validPlan);
+            Assert.True(okRes.IsValid, string.Join("; ", okRes.Errors));
+
+            var invalidPlan = new RhinoActionPlan
+            {
+                Explanation = "Missing required args",
+                Ops = new List<RhinoActionOp>
+                {
+                    new RhinoActionOp { Op = "save_python_script", FilePath = "empty.py", Code = "" },
+                    new RhinoActionOp { Op = "import_3dm", FilePath = "" }
+                }
+            };
+
+            RhinoActionValidationResult badRes = RhinoActionPlanValidator.Validate(invalidPlan);
+            Assert.False(badRes.IsValid);
+            Assert.True(badRes.Errors.Count >= 2);
+        }
+
         private sealed class StubHttpHandler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;

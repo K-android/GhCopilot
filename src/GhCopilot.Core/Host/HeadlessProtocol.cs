@@ -88,6 +88,15 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("diffPreviewSummary")]
         public string DiffPreviewSummary { get; set; } = string.Empty;
+
+        [JsonPropertyName("backupFilePath")]
+        public string BackupFilePath { get; set; } = string.Empty;
+
+        [JsonPropertyName("savedFilePaths")]
+        public List<string> SavedFilePaths { get; set; } = new List<string>();
+
+        [JsonPropertyName("dryRunSummary")]
+        public string DryRunSummary { get; set; } = string.Empty;
     }
 
     public sealed class HeadlessEndpointInfo

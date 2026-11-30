@@ -605,7 +605,10 @@ namespace GhCopilot.Rhino.Host
                 UserChoiceJson = resp.UserChoiceJson,
                 ViewportImageBase64Png = resp.ViewportImageBase64Png,
                 HasDiffPreview = resp.HasDiffPreview,
-                DiffPreviewSummary = resp.DiffPreviewSummary ?? string.Empty
+                DiffPreviewSummary = resp.DiffPreviewSummary ?? string.Empty,
+                BackupFilePath = resp.BackupFilePath ?? string.Empty,
+                SavedFilePaths = resp.SavedFilePaths ?? new System.Collections.Generic.List<string>(),
+                DryRunSummary = resp.DryRunSummary ?? string.Empty
             };
 
             if (!resp.IsSuccess && !string.IsNullOrWhiteSpace(resp.StatusLine))

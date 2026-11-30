@@ -245,7 +245,7 @@ namespace GhCopilot.Core.Rhino
                 new LlmToolDeclaration
                 {
                     Name = ToolExecuteRhinoOps,
-                    Description = "Execute one or more compiled Rhino 3D modeling, transform, layer, or viewport operations directly in the active Rhino document. Supported op values: add_point, add_line, add_arc, add_circle, add_ellipse, add_polygon, add_rectangle, add_polyline, add_helix, add_box, add_sphere, add_cylinder, add_cone, add_torus, extrude, loft, revolve, sweep1, pipe, planar_srf, cap_planar_holes, offset_curve, offset_surface, fillet_edges, boolean_union, boolean_difference, boolean_intersection, contour_slice, move, rotate, scale, mirror, twist, taper, copy, array_linear, array_polar, delete, create_layer, set_layer, set_color, rename, select, hide, show, set_display_mode, zoom, set_view, set_camera, join_breps, flip_normals, rebuild_curve, set_user_text, analyze_geometry, check_intersections.",
+                    Description = "Execute one or more compiled Rhino 3D modeling, transform, layer, viewport, or local file operations directly in the active Rhino/Grasshopper session. Supported op values: add_point, add_line, add_arc, add_circle, add_ellipse, add_polygon, add_rectangle, add_polyline, add_helix, add_box, add_sphere, add_cylinder, add_cone, add_torus, extrude, loft, revolve, sweep1, pipe, planar_srf, cap_planar_holes, offset_curve, offset_surface, fillet_edges, boolean_union, boolean_difference, boolean_intersection, contour_slice, move, rotate, scale, mirror, twist, taper, copy, array_linear, array_polar, delete, create_layer, set_layer, set_color, rename, select, hide, show, set_display_mode, zoom, set_view, set_camera, join_breps, flip_normals, rebuild_curve, set_user_text, analyze_geometry, check_intersections, export_to_3dm, import_3dm, save_python_script, save_gh_file, open_gh_file.",
                     ParametersSchemaJson = BuildExecuteRhinoOpsSchemaJson()
                 },
                 new LlmToolDeclaration
@@ -371,7 +371,11 @@ namespace GhCopilot.Core.Rhino
                     ["userTextValue"] = new { type = "string" },
                     ["pointCount"] = new { type = "integer" },
                     ["degree"] = new { type = "integer" },
-                    ["tolerance"] = new { type = "number" }
+                    ["tolerance"] = new { type = "number" },
+                    ["filePath"] = new { type = "string", description = "Optional target path or filename for export_to_3dm, import_3dm, save_python_script, save_gh_file, or open_gh_file." },
+                    ["overwrite"] = new { type = "boolean", description = "Overwrite existing file when saving locally (default false auto-versions)." },
+                    ["description"] = new { type = "string", description = "Short header note when saving a Python script." },
+                    ["code"] = new { type = "string", description = "Python script source code for save_python_script." }
                 },
                 required = new[] { "op" }
             };

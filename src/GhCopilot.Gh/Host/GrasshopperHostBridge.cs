@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -21,7 +22,7 @@ namespace GhCopilot.Gh.Host
     /// Exposes live Grasshopper host state, preview actions, index management, recipes,
     /// multi-provider BYOK generation, and canvas awareness.
     /// </summary>
-    public sealed partial class GrasshopperHostBridge : IGrasshopperHostBridge, IChatHostBridge, IHeadlessChatBridge
+    public sealed partial class GrasshopperHostBridge : IGrasshopperHostBridge, IGrasshopperFileBridge, IChatHostBridge, IHeadlessChatBridge
     {
         private readonly object _previewLock = new object();
         private readonly object _indexLock = new object();
@@ -453,6 +454,110 @@ namespace GhCopilot.Gh.Host
                     _activePreview = null;
                 }
             }
+        }
+
+        public bool TryBackupActiveDocument(out string backupPath)
+        {
+            string localPath = string.Empty;
+            bool saved = false;
+            try
+            {
+                UiThread.MutateActiveDocument(doc =>
+                {
+                    string docName = !string.IsNullOrWhiteSpace(doc.DisplayName)
+                        ? doc.DisplayName
+                        : (!string.IsNullOrWhiteSpace(doc.FilePath) ? Path.GetFileNameWithoutExtension(doc.FilePath) : "GrasshopperDef");
+                    localPath = LocalWorkspaceSafetyStore.BuildBackupPath("grasshopper", docName, ".gh");
+                    var io = new GH_DocumentIO(doc);
+                    saved = io.SaveQuiet(localPath);
+                    if (saved)
+                    {
+                        LocalWorkspaceSafetyStore.PruneOldBackups(
+                            Path.GetDirectoryName(localPath) ?? LocalWorkspaceSafetyStore.GetBackupsDir("grasshopper"),
+                            15);
+                    }
+                });
+            }
+            catch
+            {
+                saved = false;
+            }
+            backupPath = saved ? localPath : string.Empty;
+            return saved;
+        }
+
+        public bool TrySaveActiveDocument(string? requestedPath, bool overwrite, out string savedPath, out string error)
+        {
+            string localPath = string.Empty;
+            string localErr = string.Empty;
+            bool ok = false;
+            try
+            {
+                UiThread.MutateActiveDocument(doc =>
+                {
+                    string? docDir = !string.IsNullOrWhiteSpace(doc.FilePath) ? Path.GetDirectoryName(doc.FilePath) : null;
+                    string fallbackName = !string.IsNullOrWhiteSpace(doc.DisplayName) ? doc.DisplayName : "MantisDefinition";
+                    localPath = LocalWorkspaceSafetyStore.ResolveSafeOutputPath(requestedPath, "gh", ".gh", fallbackName, overwrite, docDir);
+                    var io = new GH_DocumentIO(doc);
+                    ok = io.SaveQuiet(localPath);
+                    if (!ok) localErr = $"GH_DocumentIO.SaveQuiet returned false for '{localPath}'.";
+                });
+            }
+            catch (Exception ex)
+            {
+                ok = false;
+                localErr = ex.Message;
+            }
+            savedPath = ok ? localPath : string.Empty;
+            error = localErr;
+            return ok;
+        }
+
+        public bool TryOpenDocument(string filePath, out string status, out string error)
+        {
+            string localStatus = string.Empty;
+            string localErr = string.Empty;
+            bool ok = false;
+            try
+            {
+                string raw = (filePath ?? string.Empty).Trim().Trim('"');
+                if (!File.Exists(raw))
+                {
+                    status = string.Empty;
+                    error = $"Grasshopper file not found: '{raw}'.";
+                    return false;
+                }
+                string ext = (Path.GetExtension(raw) ?? string.Empty).ToLowerInvariant();
+                if (ext != ".gh" && ext != ".ghx")
+                {
+                    status = string.Empty;
+                    error = $"Expected .gh or .ghx file, got '{ext}'.";
+                    return false;
+                }
+
+                UiThread.MutateActiveDocument(_ =>
+                {
+                    var io = new GH_DocumentIO();
+                    if (!io.Open(raw) || io.Document == null)
+                    {
+                        localErr = $"Failed to open Grasshopper document '{raw}'.";
+                        return;
+                    }
+                    Instances.DocumentServer.AddDocument(io.Document);
+                    if (Instances.ActiveCanvas != null)
+                        Instances.ActiveCanvas.Document = io.Document;
+                    localStatus = $"Opened Grasshopper definition '{Path.GetFileName(raw)}' ({io.Document.ObjectCount} object(s)).";
+                    ok = true;
+                });
+            }
+            catch (Exception ex)
+            {
+                ok = false;
+                localErr = ex.Message;
+            }
+            status = localStatus;
+            error = localErr;
+            return ok;
         }
     }
 }

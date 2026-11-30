@@ -240,6 +240,18 @@ namespace GhCopilot.Core.Rhino
 
         [JsonPropertyName("tolerance")]
         public double? Tolerance { get; set; }
+
+        [JsonPropertyName("filePath")]
+        public string? FilePath { get; set; }
+
+        [JsonPropertyName("overwrite")]
+        public bool? Overwrite { get; set; }
+
+        [JsonPropertyName("description")]
+        public string? Description { get; set; }
+
+        [JsonPropertyName("code")]
+        public string? Code { get; set; }
     }
 
     public sealed class RhinoActionValidationResult
@@ -321,7 +333,12 @@ namespace GhCopilot.Core.Rhino
             "rebuild_curve",
             "set_user_text",
             "analyze_geometry",
-            "check_intersections"
+            "check_intersections",
+            "export_to_3dm",
+            "import_3dm",
+            "save_python_script",
+            "save_gh_file",
+            "open_gh_file"
         };
 
         private static readonly HashSet<string> SupportedOps = new HashSet<string>(
@@ -828,6 +845,23 @@ namespace GhCopilot.Core.Rhino
                 case "flip_normals":
                 case "analyze_geometry":
                 case "check_intersections":
+                case "export_to_3dm":
+                case "save_gh_file":
+                    break;
+
+                case "import_3dm":
+                case "open_gh_file":
+                    if (string.IsNullOrWhiteSpace(op.FilePath))
+                    {
+                        errors.Add($"{prefix}: Non-empty 'filePath' is required.");
+                    }
+                    break;
+
+                case "save_python_script":
+                    if (string.IsNullOrWhiteSpace(op.Code))
+                    {
+                        errors.Add($"{prefix}: Non-empty 'code' is required for save_python_script.");
+                    }
                     break;
             }
         }

@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Linq;
+using GhCopilot.Core.Host;
 using GhCopilot.Core.Rhino;
 using Rhino;
 using Rhino.Display;
 using Rhino.DocObjects;
+using Rhino.FileIO;
 using Rhino.Geometry;
 using Rhino.Geometry.Morphs;
 
@@ -17,6 +20,9 @@ namespace GhCopilot.Rhino.Host
         public int ModifiedCount { get; set; }
         public int DeletedCount { get; set; }
         public bool ViewportUpdated { get; set; }
+        public string BackupFilePath { get; set; } = string.Empty;
+        public List<string> SavedFilePaths { get; } = new List<string>();
+        public string DryRunSummary { get; set; } = string.Empty;
         public List<Guid> CreatedIds { get; } = new List<Guid>();
         public List<string> AppliedNotes { get; } = new List<string>();
         public List<string> Warnings { get; } = new List<string>();
@@ -106,7 +112,7 @@ namespace GhCopilot.Rhino.Host
             return Execute(doc, demoPlan);
         }
 
-        public RhinoExecutionResult Execute(RhinoDoc doc, RhinoActionPlan plan)
+        public RhinoExecutionResult Execute(RhinoDoc doc, RhinoActionPlan plan, bool isDryRun = false)
         {
             if (doc is null) throw new ArgumentNullException(nameof(doc));
             if (plan is null) throw new ArgumentNullException(nameof(plan));
@@ -115,13 +121,22 @@ namespace GhCopilot.Rhino.Host
             var turnCreatedIds = new List<Guid>();
             var latestOpIds = new List<Guid>();
 
+            if (!isDryRun && ShouldAutoBackup(plan))
+            {
+                result.BackupFilePath = TryCreateAutoBackup3dm(doc) ?? string.Empty;
+            }
+
             uint undoSerial = doc.BeginUndoRecord("GH Copilot: Direct Rhino Action");
             try
             {
                 foreach (RhinoActionOp op in plan.Ops)
                 {
+                    if (isDryRun && IsExternalOrViewportOp(op?.Op))
+                    {
+                        continue;
+                    }
                     int beforeCount = turnCreatedIds.Count;
-                    ExecuteOp(doc, op, turnCreatedIds, latestOpIds, result);
+                    ExecuteOp(doc, op!, turnCreatedIds, latestOpIds, result);
                     if (turnCreatedIds.Count > beforeCount)
                     {
                         latestOpIds.Clear();
@@ -138,14 +153,14 @@ namespace GhCopilot.Rhino.Host
                     return obj is null || obj.IsDeleted;
                 });
 
-                if (turnCreatedIds.Count > 0)
+                if (!isDryRun && turnCreatedIds.Count > 0)
                 {
                     result.CreatedIds.AddRange(turnCreatedIds);
                     _lastCreatedIds.Clear();
                     _lastCreatedIds.AddRange(turnCreatedIds);
                 }
 
-                if (result.MadeDocumentChanges && undoSerial > 0)
+                if (!isDryRun && result.MadeDocumentChanges && undoSerial > 0)
                 {
                     CanUndoLastTurn = true;
                 }
@@ -156,10 +171,120 @@ namespace GhCopilot.Rhino.Host
                 {
                     doc.EndUndoRecord(undoSerial);
                 }
-                doc.Views?.Redraw();
+                if (!isDryRun)
+                {
+                    doc.Views?.Redraw();
+                }
             }
 
             return result;
+        }
+
+        public static bool ShouldAutoBackup(RhinoActionPlan plan)
+        {
+            if (plan?.Ops == null || plan.Ops.Count == 0) return false;
+            if (plan.Ops.Count >= 10) return true;
+            foreach (var op in plan.Ops)
+            {
+                string name = (op?.Op ?? string.Empty).Trim().ToLowerInvariant();
+                if (name == "delete" || name == "boolean_difference" || name == "boolean_union" || name == "boolean_intersection")
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool IsExternalOrViewportOp(string? rawOp)
+        {
+            string name = (rawOp ?? string.Empty).Trim().ToLowerInvariant();
+            return name == "export_to_3dm" || name == "import_3dm" || name == "save_python_script" ||
+                   name == "save_gh_file" || name == "open_gh_file" ||
+                   name == "zoom" || name == "set_view" || name == "set_camera" || name == "set_display_mode";
+        }
+
+        public static string? TryCreateAutoBackup3dm(RhinoDoc doc)
+        {
+            if (doc == null) return null;
+            try
+            {
+                string docTitle = string.IsNullOrWhiteSpace(doc.Name) ? "Untitled" : doc.Name;
+                string backupPath = LocalWorkspaceSafetyStore.BuildBackupPath("rhino", docTitle, ".3dm");
+                using (var f3dm = new File3dm())
+                {
+                    f3dm.Settings.ModelUnitSystem = doc.ModelUnitSystem;
+                    var layerIndexMap = new Dictionary<int, int>();
+                    foreach (Layer layer in doc.Layers)
+                    {
+                        if (layer == null || layer.IsDeleted) continue;
+                        var copyLayer = new Layer
+                        {
+                            Name = layer.Name,
+                            Color = layer.Color,
+                            IsVisible = layer.IsVisible
+                        };
+                        int newIdx = f3dm.AllLayers.Count;
+                        f3dm.AllLayers.Add(copyLayer);
+                        layerIndexMap[layer.Index] = newIdx;
+                    }
+
+                    var settings = new ObjectEnumeratorSettings { NormalObjects = true, HiddenObjects = true, DeletedObjects = false };
+                    foreach (RhinoObject obj in doc.Objects.GetObjectList(settings) ?? Enumerable.Empty<RhinoObject>())
+                    {
+                        if (obj?.Geometry == null || obj.IsDeleted) continue;
+                        GeometryBase? dup = obj.Geometry.Duplicate();
+                        if (dup == null) continue;
+                        ObjectAttributes attrs = obj.Attributes.Duplicate();
+                        if (layerIndexMap.TryGetValue(attrs.LayerIndex, out int mappedLayer))
+                            attrs.LayerIndex = mappedLayer;
+                        f3dm.Objects.Add(dup, attrs);
+                    }
+
+                    if (!f3dm.Write(backupPath, 7))
+                        return null;
+                }
+
+                LocalWorkspaceSafetyStore.PruneOldBackups(Path.GetDirectoryName(backupPath) ?? LocalWorkspaceSafetyStore.GetBackupsDir("rhino"), 15);
+                return backupPath;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public string DryRunInHeadlessDoc(RhinoDoc liveDoc, RhinoActionPlan plan)
+        {
+            if (liveDoc == null || plan == null) return string.Empty;
+            try
+            {
+                using (RhinoDoc sandbox = RhinoDoc.CreateHeadless(null))
+                {
+                    sandbox.ModelUnitSystem = liveDoc.ModelUnitSystem;
+                    var settings = new ObjectEnumeratorSettings { NormalObjects = true, HiddenObjects = false, DeletedObjects = false };
+                    int copied = 0;
+                    foreach (RhinoObject obj in (liveDoc.Objects.GetObjectList(settings) ?? Enumerable.Empty<RhinoObject>()).Take(150))
+                    {
+                        if (obj?.Geometry == null || obj.IsDeleted) continue;
+                        GeometryBase? dup = obj.Geometry.Duplicate();
+                        if (dup == null) continue;
+                        ObjectAttributes attrs = obj.Attributes.Duplicate();
+                        if (!string.IsNullOrWhiteSpace(obj.Name)) attrs.Name = obj.Name;
+                        sandbox.Objects.Add(dup, attrs);
+                        copied++;
+                    }
+
+                    RhinoExecutionResult sim = Execute(sandbox, plan, isDryRun: true);
+                    int invalidCount = 0;
+                    foreach (RhinoObject o in sandbox.Objects.GetObjectList(settings) ?? Enumerable.Empty<RhinoObject>())
+                    {
+                        if (o?.Geometry != null && !o.Geometry.IsValid) invalidCount++;
+                    }
+                    return $"Headless 3D Sandbox ({copied} seed obj(s)): +{sim.CreatedCount} create, ~{sim.ModifiedCount} modify, -{sim.DeletedCount} delete, Invalid={invalidCount}";
+                }
+            }
+            catch (Exception ex)
+            {
+                return "Headless sandbox note: " + ex.Message;
+            }
         }
 
         private void ExecuteOp(
@@ -1673,6 +1798,162 @@ namespace GhCopilot.Rhino.Host
                     string clashMsg = $"Intersection check across {setA.Count} x {setB.Count} objects: {clashes} clash pair(s) detected.";
                     result.AppliedNotes.Add(clashMsg);
                     if (clashes > 0) result.Warnings.Add(clashMsg);
+                    break;
+                }
+
+                case "export_to_3dm":
+                {
+                    List<RhinoObject> targets = ResolveTargets(doc, op.Target, turnCreatedIds, latestOpIds, defaultToAllWhenShow: true, preferMultipleTurnCreated: true);
+                    if (targets.Count == 0)
+                    {
+                        result.Warnings.Add("export_to_3dm found no matching objects to export.");
+                        break;
+                    }
+
+                    string? activeDocDir = !string.IsNullOrWhiteSpace(doc.Path) ? Path.GetDirectoryName(doc.Path) : null;
+                    string fallbackName = !string.IsNullOrWhiteSpace(op.Name) ? op.Name! : (string.IsNullOrWhiteSpace(doc.Name) ? "MantisExport" : Path.GetFileNameWithoutExtension(doc.Name));
+                    string outPath = LocalWorkspaceSafetyStore.ResolveSafeOutputPath(op.FilePath, "3dm", ".3dm", fallbackName, op.Overwrite == true, activeDocDir);
+
+                    using (var f3dm = new File3dm())
+                    {
+                        f3dm.Settings.ModelUnitSystem = doc.ModelUnitSystem;
+                        var layerMap = new Dictionary<int, int>();
+                        int exported = 0;
+                        foreach (RhinoObject obj in targets)
+                        {
+                            if (obj?.Geometry == null || obj.IsDeleted) continue;
+                            GeometryBase? dup = obj.Geometry.Duplicate();
+                            if (dup == null) continue;
+                            ObjectAttributes attrs = obj.Attributes.Duplicate();
+                            if (!layerMap.TryGetValue(attrs.LayerIndex, out int fLayerIdx))
+                            {
+                                Layer? srcLayer = doc.Layers?.FindIndex(attrs.LayerIndex);
+                                string layerName = srcLayer != null && !srcLayer.IsDeleted ? srcLayer.Name : "Default";
+                                fLayerIdx = f3dm.AllLayers.Count;
+                                f3dm.AllLayers.Add(new Layer { Name = layerName, Color = srcLayer?.Color ?? Color.Black });
+                                layerMap[attrs.LayerIndex] = fLayerIdx;
+                            }
+                            attrs.LayerIndex = fLayerIdx;
+                            f3dm.Objects.Add(dup, attrs);
+                            exported++;
+                        }
+
+                        if (!f3dm.Write(outPath, 7))
+                            throw new InvalidOperationException($"Failed to write .3dm file '{outPath}'.");
+
+                        result.SavedFilePaths.Add(outPath);
+                        result.AppliedNotes.Add($"Exported {exported} object(s) to {outPath}");
+                    }
+                    break;
+                }
+
+                case "import_3dm":
+                {
+                    string rawPath = (op.FilePath ?? string.Empty).Trim().Trim('"');
+                    if (!File.Exists(rawPath))
+                        throw new FileNotFoundException($"3dm file not found: '{rawPath}'", rawPath);
+
+                    using (File3dm? f3dm = File3dm.Read(rawPath))
+                    {
+                        if (f3dm == null)
+                            throw new InvalidOperationException($"Could not read Rhino .3dm file '{rawPath}'.");
+
+                        Vector3d offset = op.Origin != null && op.Origin.Length >= 3
+                            ? new Vector3d(op.Origin[0], op.Origin[1], op.Origin[2])
+                            : Vector3d.Zero;
+                        bool hasOffset = offset.Length > 1e-9;
+                        Transform xform = hasOffset ? Transform.Translation(offset) : Transform.Identity;
+
+                        int imported = 0;
+                        foreach (File3dmObject fObj in f3dm.Objects)
+                        {
+                            GeometryBase? geom = fObj?.Geometry?.Duplicate();
+                            if (geom == null) continue;
+                            if (hasOffset) geom.Transform(xform);
+
+                            ObjectAttributes attrs = fObj!.Attributes?.Duplicate() ?? doc.CreateDefaultAttributes();
+                            if (!string.IsNullOrWhiteSpace(op.Layer))
+                            {
+                                int lIdx = EnsureLayer(doc, op.Layer!.Trim(), null, null);
+                                if (lIdx >= 0) attrs.LayerIndex = lIdx;
+                            }
+                            else
+                            {
+                                Layer? srcLayer = f3dm.AllLayers.FindIndex(attrs.LayerIndex);
+                                string lName = srcLayer != null && !string.IsNullOrWhiteSpace(srcLayer.Name) ? srcLayer.Name : "Imported_3dm";
+                                int[]? lColor = srcLayer != null ? new[] { (int)srcLayer.Color.R, (int)srcLayer.Color.G, (int)srcLayer.Color.B } : null;
+                                int lIdx = EnsureLayer(doc, lName, lColor, null);
+                                if (lIdx >= 0) attrs.LayerIndex = lIdx;
+                            }
+
+                            Guid id = doc.Objects.Add(geom, attrs);
+                            if (id != Guid.Empty)
+                            {
+                                turnCreatedIds.Add(id);
+                                result.CreatedCount++;
+                                imported++;
+                            }
+                        }
+
+                        if (imported == 0) result.Warnings.Add($"import_3dm loaded 0 objects from '{rawPath}'.");
+                        else result.AppliedNotes.Add($"Imported {imported} object(s) from {Path.GetFileName(rawPath)}");
+                    }
+                    break;
+                }
+
+                case "save_python_script":
+                {
+                    string? activeDocDir = !string.IsNullOrWhiteSpace(doc.Path) ? Path.GetDirectoryName(doc.Path) : null;
+                    string savedPy = LocalWorkspaceSafetyStore.SavePythonScript(
+                        op.Code ?? string.Empty,
+                        op.FilePath,
+                        "Mantis-Rhino",
+                        op.Description ?? op.Name,
+                        op.Overwrite == true,
+                        activeDocDir);
+                    result.SavedFilePaths.Add(savedPy);
+                    result.AppliedNotes.Add($"Saved Python script to {savedPy}");
+                    break;
+                }
+
+                case "save_gh_file":
+                {
+                    if (CopilotHostRegistry.GrasshopperBridge is IGrasshopperFileBridge ghFiles)
+                    {
+                        if (ghFiles.TrySaveActiveDocument(op.FilePath, op.Overwrite == true, out string savedGh, out string ghErr))
+                        {
+                            result.SavedFilePaths.Add(savedGh);
+                            result.AppliedNotes.Add($"Saved Grasshopper file to {savedGh}");
+                        }
+                        else
+                        {
+                            result.Warnings.Add($"save_gh_file failed: {ghErr}");
+                        }
+                    }
+                    else
+                    {
+                        result.Warnings.Add("save_gh_file requires Grasshopper to be loaded in Rhino.");
+                    }
+                    break;
+                }
+
+                case "open_gh_file":
+                {
+                    if (CopilotHostRegistry.GrasshopperBridge is IGrasshopperFileBridge ghFiles)
+                    {
+                        if (ghFiles.TryOpenDocument(op.FilePath ?? string.Empty, out string status, out string ghErr))
+                        {
+                            result.AppliedNotes.Add(status);
+                        }
+                        else
+                        {
+                            result.Warnings.Add($"open_gh_file failed: {ghErr}");
+                        }
+                    }
+                    else
+                    {
+                        result.Warnings.Add("open_gh_file requires Grasshopper to be loaded in Rhino.");
+                    }
                     break;
                 }
             }

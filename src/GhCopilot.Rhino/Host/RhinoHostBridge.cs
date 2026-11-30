@@ -693,7 +693,10 @@ namespace GhCopilot.Rhino.Host
                     ModelId = settings.ModelId,
                     Provider = settings.Provider,
                     ViewportImageBase64Png = afterViewport.ViewportImageBase64Png,
-                    ViewportVerificationSummary = afterSummary
+                    ViewportVerificationSummary = afterSummary,
+                    BackupFilePath = execResult.BackupFilePath ?? string.Empty,
+                    SavedFilePaths = execResult.SavedFilePaths.ToList(),
+                    DryRunSummary = execResult.DryRunSummary ?? string.Empty
                 });
             }
             catch (OperationCanceledException)
@@ -783,6 +786,9 @@ namespace GhCopilot.Rhino.Host
             string? userChoiceJson = null;
             bool anyExecutionAttempted = false;
             RhinoExecutionResult? lastExecResult = null;
+            string backupFilePath = string.Empty;
+            var savedFilePaths = new List<string>();
+            string dryRunSummary = string.Empty;
 
             await InvokeOnUiAsync(() =>
             {
@@ -980,11 +986,20 @@ namespace GhCopilot.Rhino.Host
                         }
 
                         ReportStage($"🐍 Running RhinoCommon script: {description}...");
-                        RhinoPythonRunResult pyRes = await InvokeOnUiAsync(() =>
+                        (RhinoPythonRunResult pyRes, string? autoBak) = await InvokeOnUiAsync(() =>
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            return RhinoPythonScriptRunner.Execute(RhinoDoc.ActiveDoc, code, description, rollbackOnInvalid);
+                            RhinoDoc? liveDoc = RhinoDoc.ActiveDoc;
+                            string? bak = string.IsNullOrWhiteSpace(backupFilePath) && liveDoc != null
+                                ? RhinoActionExecutor.TryCreateAutoBackup3dm(liveDoc)
+                                : null;
+                            RhinoPythonRunResult r = RhinoPythonScriptRunner.Execute(liveDoc, code, description, rollbackOnInvalid);
+                            return (r, bak);
                         }).ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(autoBak))
+                        {
+                            backupFilePath = autoBak!;
+                        }
 
                         if (pyRes.Ok)
                         {
@@ -1160,19 +1175,31 @@ namespace GhCopilot.Rhino.Host
                         }
 
                         ReportStage($"⚡ Executing {parsedPlan.Ops.Count} Rhino operation(s)...");
-                        (RhinoExecutionResult exec, int invalidCount, int openBreps) = await InvokeOnUiAsync(() =>
+                        bool runDryFirst = RhinoActionExecutor.ShouldAutoBackup(parsedPlan);
+                        (RhinoExecutionResult exec, int invalidCount, int openBreps, string dryMsg) = await InvokeOnUiAsync(() =>
                         {
                             cancellationToken.ThrowIfCancellationRequested();
                             RhinoDoc doc = RhinoDoc.ActiveDoc ?? throw new InvalidOperationException("Active Rhino document is unavailable.");
+                            string simText = runDryFirst ? _executor.DryRunInHeadlessDoc(doc, parsedPlan) : string.Empty;
                             RhinoExecutionResult res = _executor.Execute(doc, parsedPlan);
                             (int inv, int open, _) = MeasureDocGeometryHealth(doc);
-                            return (res, inv, open);
+                            return (res, inv, open, simText);
                         }).ConfigureAwait(false);
+
+                        if (!string.IsNullOrWhiteSpace(exec.BackupFilePath) && string.IsNullOrWhiteSpace(backupFilePath))
+                            backupFilePath = exec.BackupFilePath;
+                        if (!string.IsNullOrWhiteSpace(dryMsg))
+                            dryRunSummary = dryMsg;
+                        foreach (string sf in exec.SavedFilePaths)
+                        {
+                            if (!string.IsNullOrWhiteSpace(sf) && !savedFilePaths.Contains(sf))
+                                savedFilePaths.Add(sf);
+                        }
 
                         ReportStage("🛡️ Verifying Rhino geometry...");
                         RhinoVerificationReport verification = RhinoVerificationEngine.Verify(
                             parsedPlan,
-                            exec.CreatedCount,
+                            exec.CreatedCount + exec.SavedFilePaths.Count,
                             exec.ModifiedCount,
                             exec.DeletedCount,
                             invalidCount,
@@ -1388,7 +1415,10 @@ namespace GhCopilot.Rhino.Host
                 ViewportVerificationSummary = afterSummary,
                 UserChoiceJson = userChoiceJson,
                 HasDiffPreview = diffPreviewActive,
-                DiffPreviewSummary = diffPreviewSummary
+                DiffPreviewSummary = diffPreviewSummary,
+                BackupFilePath = backupFilePath,
+                SavedFilePaths = savedFilePaths,
+                DryRunSummary = dryRunSummary
             });
         }
 
@@ -1403,7 +1433,7 @@ namespace GhCopilot.Rhino.Host
                 "1. GROUND FIRST (NEVER GUESS): Whenever the user mentions existing geometry ('this roof', 'these walls', 'selected', 'protruding', 'trim', 'cut', 'fix', 'align', or attaches a screenshot), call 'inspect_rhino_selection' FIRST. It returns exact selected GUIDs, solid/open Brep status, layers, bounding boxes, AND nearby/overlapping objects with spatial relation tags (extends_above_selection_z, extends_outside_selection_xy, intersects_selection_bbox). Use 'inspect_bim_sync_state' whenever checking or stamping Rhino <-> Revit BIM round-trip metadata (BIM_SyncId, BIM_Category, BIM_Level, BIM_GeometryHash). Use 'inspect_rhino_scene' for broader document metadata.\n" +
                 "2. DISAMBIGUATE ONLY WHEN GENUINELY AMBIGUOUS: If the prompt has 2+ materially different geometric interpretations (e.g., trim walls only below a sloped roof surface vs. also clip outside the roof plan footprint, or nothing is selected when the user said 'this selected roof'), call 'ask_user_options' with your measured diagnosis and 2-4 crisp numbered choices (1..N + Other). If the intent is clear from selection + prompt + image, proceed directly without unnecessary back-and-forth.\n" +
                 "3. PICK THE RIGHT EXECUTION TOOL:\n" +
-                "   - Use 'execute_rhino_ops' for clean primitives, simple transforms, layers, naming, colors, and viewport operations.\n" +
+                "   - Use 'execute_rhino_ops' for clean primitives, simple transforms, layers, naming, colors, viewport operations, AND standalone local file authoring/loading ('export_to_3dm', 'import_3dm', 'save_python_script', 'save_gh_file', 'open_gh_file'). When the user asks to save/export locally without a full path, omit filePath or pass just a filename to save safely into %LOCALAPPDATA%\\BIMCommandCenter\\exports\\.\n" +
                 "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), and print concise counts/diagnostics.\n" +
                 "4. CLOSED-LOOP TOPOLOGY + VISUAL SELF-VERIFICATION: Inspect returned created/modified/deleted counts, stdout, invalidGeometryCount/openBrepCount, AND the attached post-edit viewport render (or call 'capture_rhino_viewport' from Perspective/Top/Front). Visually confirm that the edit actually solved the problem (e.g. no protruding walls remain, cuts are clean). If anything looks wrong, rolled back, or left invalid/open geometry, diagnose why and fix it autonomously before finishing. Never stop mid-task expecting the user to type 'continue'." +
                 mcpHint + "\n" +

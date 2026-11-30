@@ -382,6 +382,17 @@ namespace GhCopilot.Gh.Host
                 }
 
                 ReportStage("⚡ Applying live preview to Grasshopper canvas & solving...");
+                bool shouldBackupGh = (patch != null && patch.Ops.Count > 0 &&
+                                      (patch.Ops.Any(o => !string.IsNullOrWhiteSpace(o.Op) &&
+                                            o.Op.IndexOf("delete", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                                       patch.Ops.Count >= 10))
+                                      || (graph != null && graph.Nodes.Count >= 12);
+                string ghBackupPath = string.Empty;
+                if (shouldBackupGh && TryBackupActiveDocument(out string autoBak))
+                {
+                    ghBackupPath = autoBak;
+                }
+
                 _previousChatScope.Clear();
                 _previousChatScope.AddRange(Session.LastSpawnedNodeIds);
                 var scope = new List<Guid>(snapshot.SelectedInstanceGuids);
@@ -497,6 +508,7 @@ namespace GhCopilot.Gh.Host
                 OnPreviewStateChanged();
                 CopilotGenerationResponse result = InputResponse(state);
                 result.IsSuccess = true;
+                result.BackupFilePath = ghBackupPath;
                 result.NodeCount = scope.Count;
                 result.AttemptsUsed = 1 + repairs;
                 result.EstimatedInputTokens = tokens;
