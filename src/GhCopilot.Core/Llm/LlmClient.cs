@@ -838,15 +838,19 @@ namespace GhCopilot.Core.Llm
                         {
                             if (!string.IsNullOrWhiteSpace(msg.ImageBase64))
                             {
+                                string mediaType = string.IsNullOrWhiteSpace(msg.ImageMimeType) ? "image/png" : msg.ImageMimeType!;
+                                string blockType = string.Equals(mediaType, "application/pdf", StringComparison.OrdinalIgnoreCase)
+                                    ? "document"
+                                    : "image";
                                 var blocks = new object[]
                                 {
                                     new
                                     {
-                                        type = "image",
+                                        type = blockType,
                                         source = new
                                         {
                                             type = "base64",
-                                            media_type = string.IsNullOrWhiteSpace(msg.ImageMimeType) ? "image/png" : msg.ImageMimeType!,
+                                            media_type = mediaType,
                                             data = msg.ImageBase64!
                                         }
                                     },
@@ -1022,9 +1026,10 @@ namespace GhCopilot.Core.Llm
                         }
                         else
                         {
-                            if (!string.IsNullOrWhiteSpace(msg.ImageBase64))
+                            string mime = string.IsNullOrWhiteSpace(msg.ImageMimeType) ? "image/png" : msg.ImageMimeType!;
+                            if (!string.IsNullOrWhiteSpace(msg.ImageBase64) &&
+                                mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
                             {
-                                string mime = string.IsNullOrWhiteSpace(msg.ImageMimeType) ? "image/png" : msg.ImageMimeType!;
                                 var contentArr = new object[]
                                 {
                                     new { type = "text", text = msg.Text ?? string.Empty },
