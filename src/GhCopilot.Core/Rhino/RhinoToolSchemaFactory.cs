@@ -104,6 +104,7 @@ namespace GhCopilot.Core.Rhino
         public const string ToolRunRhinoPython = "run_rhino_python";
         public const string ToolCaptureRhinoViewport = "capture_rhino_viewport";
         public const string ToolInspectBimSyncState = "inspect_bim_sync_state";
+        public const string ToolLookupRhinoApi = "lookup_rhino_api";
         public const string ToolFinishWithResponse = "finish_with_response";
         public const string ToolAskUserOptions = "ask_user_options";
 
@@ -240,6 +241,24 @@ namespace GhCopilot.Core.Rhino
                                 description = "If true, assign missing BIM_SyncId and update BIM_GeometryHash UserText on inspected objects in a single undo record so future edits track diffs cleanly."
                             }
                         }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolLookupRhinoApi,
+                    Description = "Reflect live loaded RhinoCommon / Grasshopper .NET assemblies on demand for exact class constructors, method overloads, properties, or enums before writing run_rhino_python code (e.g. 'Brep.CreateBooleanDifference', 'Extrusion', 'File3dm').",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            query = new
+                            {
+                                type = "string",
+                                description = "Exact or partial .NET type or Type.Member query (e.g. 'Brep.CreateBooleanDifference' or 'Extrusion')."
+                            }
+                        },
+                        required = new[] { "query" }
                     })
                 },
                 new LlmToolDeclaration

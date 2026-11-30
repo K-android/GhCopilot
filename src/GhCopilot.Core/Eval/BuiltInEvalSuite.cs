@@ -2,8 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using GhCopilot.Core.Llm;
 using GhCopilot.Core.Rhino;
+using GhCopilot.Core.Settings;
 
 namespace GhCopilot.Core.Eval
 {
@@ -341,6 +344,115 @@ namespace GhCopilot.Core.Eval
                 res.Score = totalChecks == 0 ? 1.0 : Math.Round((double)res.ChecksPassed.Count / totalChecks, 2);
                 res.Passed = res.ChecksFailed.Count == 0;
                 res.Notes = res.Passed ? $"{res.ChecksPassed.Count} check(s) passed" : string.Join("; ", res.ChecksFailed);
+                report.Results.Add(res);
+            }
+
+            return report;
+        }
+
+        /// <summary>
+        /// Runs Turn-1 native tool-calling accuracy, latency, and input-token benchmarks against a live LLM
+        /// using an explicitly supplied list of tool declarations (or dynamic per-case provider).
+        /// </summary>
+        public static async Task<EvalSuiteReport> RunLiveToolSelectionEvalAsync(
+            LlmClient client,
+            AppSettings settings,
+            string apiKey,
+            Func<EvalCase, IReadOnlyList<LlmToolDeclaration>> toolProvider,
+            string systemInstruction,
+            IEnumerable<EvalCase> cases,
+            string modeLabel = "live_llm_tool_eval",
+            CancellationToken ct = default)
+        {
+            if (client == null) throw new ArgumentNullException(nameof(client));
+            if (toolProvider == null) throw new ArgumentNullException(nameof(toolProvider));
+
+            var report = new EvalSuiteReport
+            {
+                RunTimestampUtc = DateTime.UtcNow,
+                Mode = string.IsNullOrWhiteSpace(modeLabel) ? "live_llm_tool_eval" : modeLabel
+            };
+
+            settings = settings ?? new AppSettings();
+            TimeSpan timeout = TimeSpan.FromSeconds(Math.Max(30, settings.RequestTimeoutSeconds));
+
+            foreach (EvalCase c in cases ?? Enumerable.Empty<EvalCase>())
+            {
+                ct.ThrowIfCancellationRequested();
+                IReadOnlyList<LlmToolDeclaration> tools = toolProvider(c) ?? Array.Empty<LlmToolDeclaration>();
+                var messages = new List<LlmToolTurnMessage>
+                {
+                    new LlmToolTurnMessage
+                    {
+                        Role = "user",
+                        Text = c.Prompt
+                    }
+                };
+
+                var sw = Stopwatch.StartNew();
+                var res = new EvalCaseResult
+                {
+                    CaseId = c.Id,
+                    Host = c.Host,
+                    Category = c.Category
+                };
+
+                try
+                {
+                    LlmToolTurnResult turn = await client.GenerateToolTurnAsync(
+                        apiKey,
+                        settings.ModelId,
+                        systemInstruction,
+                        messages,
+                        tools,
+                        timeout,
+                        ct,
+                        settings.Provider,
+                        settings.GetEffectiveEndpointUrl()).ConfigureAwait(false);
+                    sw.Stop();
+
+                    var calledNames = (turn.ToolCalls ?? new List<LlmToolCall>())
+                        .Select(tc => tc.Name ?? string.Empty)
+                        .Where(n => !string.IsNullOrWhiteSpace(n))
+                        .ToList();
+
+                    int inTok = turn.Usage?.PromptTokens ?? 0;
+                    int outTok = turn.Usage?.ResponseTokens ?? 0;
+
+                    if (calledNames.Count == 0)
+                    {
+                        res.ChecksFailed.Add("no_tool_called");
+                    }
+                    else
+                    {
+                        bool anyExpected = c.ExpectedTools == null || c.ExpectedTools.Count == 0 ||
+                            calledNames.Any(cn => c.ExpectedTools.Contains(cn, StringComparer.OrdinalIgnoreCase));
+
+                        res.ChecksPassed.Add($"called:{string.Join(",", calledNames)}");
+                        if (!anyExpected && !calledNames.Contains("load_revit_tools", StringComparer.OrdinalIgnoreCase) &&
+                            !calledNames.Contains("query_elements", StringComparer.OrdinalIgnoreCase) &&
+                            !calledNames.Contains("inspect_mesh_diagnostics", StringComparer.OrdinalIgnoreCase))
+                        {
+                            res.ChecksFailed.Add($"unexpected_first_tool:{string.Join(",", calledNames)} (expected one of {string.Join("/", c.ExpectedTools ?? new List<string>())})");
+                        }
+                    }
+
+                    res.DurationMs = sw.ElapsedMilliseconds;
+                    int totalChecks = res.ChecksPassed.Count + res.ChecksFailed.Count;
+                    res.Score = totalChecks == 0 ? 0.0 : Math.Round((double)res.ChecksPassed.Count / totalChecks, 2);
+                    res.Passed = res.ChecksFailed.Count == 0;
+                    res.Notes = $"inTok={inTok}, outTok={outTok}, ms={res.DurationMs}, tools={tools.Count}";
+                }
+                catch (Exception ex)
+                {
+                    sw.Stop();
+                    res.DurationMs = sw.ElapsedMilliseconds;
+                    res.Passed = false;
+                    res.Score = 0.0;
+                    res.ChecksFailed.Add(ex.Message);
+                    res.Notes = $"error: {ex.Message}";
+                }
+
                 report.Results.Add(res);
             }
 

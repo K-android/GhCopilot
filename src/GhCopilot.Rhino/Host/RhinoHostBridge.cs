@@ -1115,6 +1115,35 @@ namespace GhCopilot.Rhino.Host
                             IsError = false
                         });
                     }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolLookupRhinoApi, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string query = string.Empty;
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                            {
+                                using JsonDocument argsDoc = JsonDocument.Parse(call.ArgumentsJson);
+                                if (argsDoc.RootElement.TryGetProperty("query", out JsonElement qEl) && qEl.ValueKind == JsonValueKind.String)
+                                    query = qEl.GetString() ?? string.Empty;
+                            }
+                        }
+                        catch { }
+
+                        ReportStage($"📚 Reflecting RhinoCommon API: {query}...");
+                        string sigs = DotNetApiReflector.LookupSymbols(query, new[] { "RhinoCommon", "Grasshopper" });
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(new
+                            {
+                                ok = !sigs.StartsWith("No loaded public", StringComparison.OrdinalIgnoreCase),
+                                query,
+                                signatures = sigs
+                            }),
+                            IsError = false
+                        });
+                    }
                     else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolInspectRhinoScene, StringComparison.OrdinalIgnoreCase))
                     {
                         ReportStage("🔎 Inspecting live Rhino document & geometry health...");
@@ -1434,7 +1463,7 @@ namespace GhCopilot.Rhino.Host
                 "2. DISAMBIGUATE ONLY WHEN GENUINELY AMBIGUOUS: If the prompt has 2+ materially different geometric interpretations (e.g., trim walls only below a sloped roof surface vs. also clip outside the roof plan footprint, or nothing is selected when the user said 'this selected roof'), call 'ask_user_options' with your measured diagnosis and 2-4 crisp numbered choices (1..N + Other). If the intent is clear from selection + prompt + image, proceed directly without unnecessary back-and-forth.\n" +
                 "3. PICK THE RIGHT EXECUTION TOOL:\n" +
                 "   - Use 'execute_rhino_ops' for clean primitives, simple transforms, layers, naming, colors, viewport operations, AND standalone local file authoring/loading ('export_to_3dm', 'import_3dm', 'save_python_script', 'save_gh_file', 'open_gh_file'). When the user asks to save/export locally without a full path, omit filePath or pass just a filename to save safely into %LOCALAPPDATA%\\BIMCommandCenter\\exports\\.\n" +
-                "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), and print concise counts/diagnostics.\n" +
+                "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). Call 'lookup_rhino_api' before writing non-trivial RhinoCommon methods so signatures match the loaded Rhino version. In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), and print concise counts/diagnostics.\n" +
                 "4. CLOSED-LOOP TOPOLOGY + VISUAL SELF-VERIFICATION: Inspect returned created/modified/deleted counts, stdout, invalidGeometryCount/openBrepCount, AND the attached post-edit viewport render (or call 'capture_rhino_viewport' from Perspective/Top/Front). Visually confirm that the edit actually solved the problem (e.g. no protruding walls remain, cuts are clean). If anything looks wrong, rolled back, or left invalid/open geometry, diagnose why and fix it autonomously before finishing. Never stop mid-task expecting the user to type 'continue'." +
                 mcpHint + "\n" +
                 "5. FINISH CLEANLY: Once both topology and visual render look right, call 'finish_with_response' with a concise summary of what was inspected, modified, and verified (or 'ask_user_options' if a user decision is needed).";

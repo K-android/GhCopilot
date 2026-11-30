@@ -815,6 +815,30 @@ namespace GhCopilot.Tests
             Assert.True(badRes.Errors.Count >= 2);
         }
 
+        [Fact]
+        public void DotNetApiReflector_ReflectsTypesMembersAndIronPythonErrorHints_AndSchemaIncludesLookupTool()
+        {
+            List<LlmToolDeclaration> decls = RhinoToolSchemaFactory.BuildToolDeclarations();
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolLookupRhinoApi);
+
+            string typeSummary = DotNetApiReflector.LookupSymbols("LocalWorkspaceSafetyStore", new[] { "Copilot.Core" });
+            Assert.Contains("LocalWorkspaceSafetyStore", typeSummary);
+            Assert.Contains("ResolveSafeOutputPath", typeSummary);
+
+            string memberSummary = DotNetApiReflector.LookupSymbols("LocalWorkspaceSafetyStore.SavePythonScript", new[] { "Copilot.Core" });
+            Assert.Contains("SavePythonScript(", memberSummary);
+            Assert.DoesNotContain("PruneOldBackups(", memberSummary);
+
+            string enumSummary = DotNetApiReflector.LookupSymbols("CopilotWorkMode", new[] { "Copilot.Core" });
+            Assert.Contains("[enum]", enumSummary);
+
+            string hint = DotNetApiReflector.TryBuildErrorReflectionHint(
+                "AttributeError: 'RhinoActionPlan' object has no attribute 'NonExistentProp'",
+                new[] { "Copilot.Core" });
+            Assert.Contains("LIVE .NET API REFLECTION HINT:", hint);
+            Assert.Contains("RhinoActionPlan", hint);
+        }
+
         private sealed class StubHttpHandler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;

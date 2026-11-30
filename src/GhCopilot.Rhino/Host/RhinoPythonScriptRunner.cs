@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using GhCopilot.Core.Host;
 using GhCopilot.Core.Rhino;
 using Rhino;
 using Rhino.DocObjects;
@@ -236,7 +237,9 @@ namespace GhCopilot.Rhino.Host
                 result.Ok = false;
                 result.RolledBack = didRollback;
                 result.Stdout = stdout.ToString().Trim();
-                result.Error = ex.Message;
+                string errMsg = ex.Message ?? "Python execution failed.";
+                string apiHint = DotNetApiReflector.TryBuildErrorReflectionHint(errMsg, new[] { "RhinoCommon", "Grasshopper" });
+                result.Error = string.IsNullOrWhiteSpace(apiHint) ? errMsg : $"{errMsg}\n\n{apiHint}";
                 return result;
             }
             finally
