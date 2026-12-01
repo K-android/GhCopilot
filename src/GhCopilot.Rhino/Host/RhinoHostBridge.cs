@@ -789,6 +789,7 @@ namespace GhCopilot.Rhino.Host
             string backupFilePath = string.Empty;
             var savedFilePaths = new List<string>();
             string dryRunSummary = string.Empty;
+            string? lastLiveScriptJson = null;
 
             await InvokeOnUiAsync(() =>
             {
@@ -1037,6 +1038,78 @@ namespace GhCopilot.Rhino.Host
                                 openBrepCount = pyRes.OpenBrepCount
                             }),
                             IsError = !pyRes.Ok
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolSaveLiveScript, StringComparison.OrdinalIgnoreCase))
+                    {
+                        LiveScriptDefinition? lsDef = null;
+                        string parseErr = string.Empty;
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                            {
+                                lsDef = JsonSerializer.Deserialize<LiveScriptDefinition>(
+                                    call.ArgumentsJson,
+                                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            parseErr = ex.Message;
+                        }
+
+                        if (lsDef == null || string.IsNullOrWhiteSpace(lsDef.Code))
+                        {
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new { ok = false, error = "Invalid save_live_script arguments: " + (string.IsNullOrWhiteSpace(parseErr) ? "code is required." : parseErr) }),
+                                IsError = true
+                            });
+                            continue;
+                        }
+
+                        ReportStage($"🎛️ Building Live Script '{lsDef.Title}'...");
+                        (LiveScriptRunResult lsRes, string? autoBak) = await InvokeOnUiAsync(() =>
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            RhinoDoc? liveDoc = RhinoDoc.ActiveDoc;
+                            string? bak = string.IsNullOrWhiteSpace(backupFilePath) && liveDoc != null
+                                ? RhinoActionExecutor.TryCreateAutoBackup3dm(liveDoc)
+                                : null;
+                            LiveScriptRunResult r = RhinoLiveScriptManager.SaveAndRun(liveDoc, lsDef);
+                            return (r, bak);
+                        }).ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(autoBak)) backupFilePath = autoBak!;
+
+                        if (lsRes.Ok && lsRes.Definition != null)
+                        {
+                            lastLiveScriptJson = LiveScriptCodec.Serialize(lsRes.Definition);
+                            totalCreated += lsRes.CreatedCount;
+                            turnMutatedCount += Math.Max(1, lsRes.CreatedCount);
+                            allNotes.Add($"Live Script '{lsRes.Definition.Title}' (id={lsRes.Definition.Id}, objects={lsRes.CreatedCount}, sliders={lsRes.Definition.Params?.Count ?? 0})");
+                        }
+                        else if (!string.IsNullOrWhiteSpace(lsRes.Error))
+                        {
+                            allWarnings.Add("Live Script error: " + lsRes.Error);
+                        }
+
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(new
+                            {
+                                ok = lsRes.Ok,
+                                id = lsRes.Definition?.Id ?? string.Empty,
+                                title = lsRes.Definition?.Title ?? lsDef.Title,
+                                created = lsRes.CreatedCount,
+                                sliders = lsRes.Definition?.Params?.Count ?? 0,
+                                stdout = lsRes.Stdout,
+                                error = lsRes.Error
+                            }),
+                            IsError = !lsRes.Ok
                         });
                     }
                     else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolCaptureRhinoViewport, StringComparison.OrdinalIgnoreCase))
@@ -1447,7 +1520,8 @@ namespace GhCopilot.Rhino.Host
                 DiffPreviewSummary = diffPreviewSummary,
                 BackupFilePath = backupFilePath,
                 SavedFilePaths = savedFilePaths,
-                DryRunSummary = dryRunSummary
+                DryRunSummary = dryRunSummary,
+                LiveScriptJson = lastLiveScriptJson
             });
         }
 
@@ -1464,6 +1538,7 @@ namespace GhCopilot.Rhino.Host
                 "3. PICK THE RIGHT EXECUTION TOOL:\n" +
                 "   - Use 'execute_rhino_ops' for clean primitives, simple transforms, layers, naming, colors, viewport operations, AND standalone local file authoring/loading ('export_to_3dm', 'import_3dm', 'save_python_script', 'save_gh_file', 'open_gh_file'). When the user asks to save/export locally without a full path, omit filePath or pass just a filename to save safely into %LOCALAPPDATA%\\BIMCommandCenter\\exports\\.\n" +
                 "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). Call 'lookup_rhino_api' before writing non-trivial RhinoCommon methods so signatures match the loaded Rhino version. In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), and print concise counts/diagnostics.\n" +
+                "   - Use 'save_live_script' whenever the user asks for a 'Live Script', reusable parametric .3dm assembly/frame with sliders, or edits parameters of an existing Live Script. Inside Live Script code, read values directly from pre-injected PARAMS dict / named parameter variables (never hardcode slider defaults) so sliders regenerate cleanly inside the .3dm.\n" +
                 "4. CLOSED-LOOP TOPOLOGY + VISUAL SELF-VERIFICATION: Inspect returned created/modified/deleted counts, stdout, invalidGeometryCount/openBrepCount, AND the attached post-edit viewport render (or call 'capture_rhino_viewport' from Perspective/Top/Front). Visually confirm that the edit actually solved the problem (e.g. no protruding walls remain, cuts are clean). If anything looks wrong, rolled back, or left invalid/open geometry, diagnose why and fix it autonomously before finishing. Never stop mid-task expecting the user to type 'continue'." +
                 mcpHint + "\n" +
                 "5. FINISH CLEANLY: Once both topology and visual render look right, call 'finish_with_response' with a concise summary of what was inspected, modified, and verified (or 'ask_user_options' if a user decision is needed).";

@@ -102,6 +102,7 @@ namespace GhCopilot.Core.Rhino
         public const string ToolInspectRhinoScene = "inspect_rhino_scene";
         public const string ToolInspectRhinoSelection = "inspect_rhino_selection";
         public const string ToolRunRhinoPython = "run_rhino_python";
+        public const string ToolSaveLiveScript = "save_live_script";
         public const string ToolCaptureRhinoViewport = "capture_rhino_viewport";
         public const string ToolInspectBimSyncState = "inspect_bim_sync_state";
         public const string ToolLookupRhinoApi = "lookup_rhino_api";
@@ -269,6 +270,46 @@ namespace GhCopilot.Core.Rhino
                 },
                 new LlmToolDeclaration
                 {
+                    Name = ToolSaveLiveScript,
+                    Description = "Create or update an editable parametric .3dm Live Script (Python 3 RhinoCommon code + typed slider parameters stored directly on the Rhino document and tagged onto generated objects so users can tweak sliders anytime without Grasshopper or re-prompting).",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            id = new { type = "string", description = "Optional snake_case identifier (omit to derive from title; reuse existing id when updating an existing Live Script)." },
+                            title = new { type = "string", description = "Human-readable name, e.g. 'Beam-and-girder frame'." },
+                            description = new { type = "string", description = "Short summary of what the parametric script builds." },
+                            category = new { type = "string", description = "Optional BIM category (e.g. 'Structural Framing', 'Curtain Panels', 'Walls', 'Roofs')." },
+                            code = new { type = "string", description = "Python RhinoCommon script using scriptcontext.doc, Rhino.Geometry, and pre-injected PARAMS dict / named parameter variables directly (do not hardcode slider values)." },
+                            @params = new
+                            {
+                                type = "array",
+                                items = new
+                                {
+                                    type = "object",
+                                    properties = new
+                                    {
+                                        name = new { type = "string", description = "Python identifier e.g. 'girder_length'." },
+                                        label = new { type = "string", description = "Slider label e.g. 'Girder length'." },
+                                        type = new { type = "string", description = "number, int, bool, or string." },
+                                        min = new { type = "number" },
+                                        max = new { type = "number" },
+                                        step = new { type = "number" },
+                                        numericValue = new { type = "number" },
+                                        boolValue = new { type = "boolean" },
+                                        stringValue = new { type = "string" },
+                                        unit = new { type = "string", description = "e.g. 'mm', 'm', 'count'." }
+                                    },
+                                    required = new[] { "name", "label", "type" }
+                                }
+                            }
+                        },
+                        required = new[] { "title", "code", "params" }
+                    })
+                },
+                new LlmToolDeclaration
+                {
                     Name = ToolFinishWithResponse,
                     Description = "Call when your Rhino task or question is complete to deliver the final response summary to the user.",
                     ParametersSchemaJson = JsonSerializer.Serialize(new
@@ -335,8 +376,10 @@ namespace GhCopilot.Core.Rhino
                     ["target"] = new { type = "string", description = "Target selector ('selected', 'last_created', 'turn_created', 'all', 'name:Wall|Roof', 'layer:Walls')." },
                     ["railTarget"] = new { type = "string", description = "Rail curve selector for sweep1." },
                     ["subtractTarget"] = new { type = "string", description = "Cutter/second solid selector for boolean_difference or boolean_intersection." },
-                    ["layer"] = new { type = "string", description = "Layer name (supports Parent::Child)." },
+                    ["layer"] = new { type = "string", description = "Layer name (supports Parent::Child). Omit if autoLayer should route to standard BIM:: layers." },
                     ["name"] = new { type = "string", description = "Object name attribute." },
+                    ["bimCategory"] = new { type = "string", description = "Optional BIM discipline category (e.g. Walls, Structural Framing, Structural Columns, Floors, Roofs, Curtain Panels, Stairs, Doors, Windows, Mass, MEP) for automatic BIM:: layer routing and UserText tagging." },
+                    ["autoLayer"] = new { type = "boolean", description = "Set false to disable automatic BIM layer routing when layer is omitted (defaults true)." },
                     ["loftType"] = new { type = "string", description = "normal, loose, tight, straight, or uniform." },
                     ["capMode"] = new { type = "string", description = "flat, round, or none." },
                     ["displayMode"] = new { type = "string", description = "Wireframe, Shaded, Rendered, Ghosted, Arctic, Monochrome, etc." },

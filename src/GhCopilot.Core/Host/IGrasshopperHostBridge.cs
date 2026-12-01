@@ -32,6 +32,26 @@ namespace GhCopilot.Core.Host
         public string BackupFilePath { get; set; } = string.Empty;
         public List<string> SavedFilePaths { get; set; } = new List<string>();
         public string DryRunSummary { get; set; } = string.Empty;
+        public string? LiveScriptJson { get; set; }
+    }
+
+    public sealed class GhBakeResult
+    {
+        public bool Ok { get; set; }
+        public string Scope { get; set; } = "selected";
+        public int BakedCount { get; set; }
+        public List<string> BakedObjectIds { get; set; } = new List<string>();
+        public List<string> TargetLayers { get; set; } = new List<string>();
+        public string Summary { get; set; } = string.Empty;
+        public List<string> Warnings { get; set; } = new List<string>();
+    }
+
+    /// <summary>
+    /// Optional capability interface for 3-scope Grasshopper baking to Rhino with BIM auto-layering.
+    /// </summary>
+    public interface IGrasshopperBakeBridge
+    {
+        GhBakeResult BakeToRhino(string scope, string? targetLayer = null, string? bimCategory = null, bool autoLayer = true);
     }
 
     /// <summary>

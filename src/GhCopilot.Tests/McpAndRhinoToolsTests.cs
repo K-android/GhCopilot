@@ -74,10 +74,11 @@ namespace GhCopilot.Tests
         public void RhinoToolSchemaFactory_BuildsGeminiSafeSchemas_AndParsesOps()
         {
             List<LlmToolDeclaration> decls = RhinoToolSchemaFactory.BuildToolDeclarations();
-            Assert.Equal(9, decls.Count);
+            Assert.Equal(10, decls.Count);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectRhinoScene);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectRhinoSelection);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolRunRhinoPython);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolSaveLiveScript);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolCaptureRhinoViewport);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectBimSyncState);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolLookupRhinoApi);
@@ -271,6 +272,73 @@ namespace GhCopilot.Tests
             string md = report.FormatMarkdownSummary();
             Assert.Contains("12/12 passed (100.0%)", md, StringComparison.Ordinal);
             Assert.Contains("rhino-01-trim-walls-roof", md, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void BimAutoLayerRouter_ResolvesDisciplineLayersAndOverrides()
+        {
+            BimLayerAssignment beam = BimAutoLayerRouter.Resolve("Structural Framing", "SteelGirder_01", null, null);
+            Assert.Equal("BIM::S-BEAM", beam.LayerPath);
+            Assert.Equal("Structural Framing", beam.BimCategory);
+            Assert.True(beam.MatchedRule);
+
+            BimLayerAssignment wall = BimAutoLayerRouter.Resolve(null, "Perimeter Wall", null, null);
+            Assert.Equal("BIM::A-WALL", wall.LayerPath);
+            Assert.Equal("Walls", wall.BimCategory);
+
+            string overridePath = Path.Combine(Path.GetTempPath(), "bim_layer_override_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                File.WriteAllText(overridePath, """[{"keywords":["skylight_custom"],"layerPath":"FIRM::F-SKYLIGHT","bimCategory":"Roofs","colorRgb":[12,34,56]}]""");
+                BimLayerAssignment custom = BimAutoLayerRouter.Resolve(null, "skylight_custom_panel", null, null, overridePath);
+                Assert.Equal("FIRM::F-SKYLIGHT", custom.LayerPath);
+                Assert.Equal("Roofs", custom.BimCategory);
+                Assert.Equal(12, custom.ColorRgb[0]);
+            }
+            finally
+            {
+                try { File.Delete(overridePath); } catch { }
+            }
+        }
+
+        [Fact]
+        public void LiveScriptCodec_RoundTripsClampsParamsAndBuildsPython()
+        {
+            var def = new LiveScriptDefinition
+            {
+                Title = "Beam & Girder Bay",
+                Description = "Parametric steel bay",
+                Category = "Structural Framing",
+                Code = "print(girder_length, bay_count, add_bridging)",
+                Params = new List<LiveScriptParam>
+                {
+                    new LiveScriptParam { Name = "girder_length", Label = "Girder Length", Type = "number", Min = 2000, Max = 12000, Step = 100, NumericValue = 6400, Unit = "mm" },
+                    new LiveScriptParam { Name = "bay_count", Label = "Bays", Type = "int", Min = 1, Max = 10, Step = 1, NumericValue = 3 },
+                    new LiveScriptParam { Name = "add_bridging", Label = "Bridging", Type = "bool", BoolValue = true }
+                }
+            };
+
+            string json = LiveScriptCodec.Serialize(def);
+            Assert.True(LiveScriptCodec.TryDeserialize(json, out LiveScriptDefinition? roundTripped));
+            Assert.NotNull(roundTripped);
+            Assert.Equal("beam_girder_bay", roundTripped!.Id);
+
+            using JsonDocument updDoc = JsonDocument.Parse("""{"girder_length": 99999, "bay_count": 4.6, "add_bridging": false}""");
+            var map = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in updDoc.RootElement.EnumerateObject()) map[p.Name] = p.Value.Clone();
+            LiveScriptCodec.ApplyParamUpdates(roundTripped, map);
+
+            Assert.Equal(12000, roundTripped.Params[0].NumericValue);
+            Assert.Equal(5, roundTripped.Params[1].NumericValue);
+            Assert.False(roundTripped.Params[2].BoolValue);
+
+            string exePy = LiveScriptCodec.BuildExecutablePython(roundTripped);
+            Assert.Contains("girder_length = 12000", exePy, StringComparison.Ordinal);
+            Assert.Contains("bay_count = 5", exePy, StringComparison.Ordinal);
+            Assert.Contains("add_bridging = False", exePy, StringComparison.Ordinal);
+
+            string libPy = LiveScriptCodec.BuildLibraryExportPython(roundTripped);
+            Assert.Contains("# @bimcc-live-script:", libPy, StringComparison.Ordinal);
         }
 
         private static void AssertNoEmptyObjectProperties(JsonElement el)

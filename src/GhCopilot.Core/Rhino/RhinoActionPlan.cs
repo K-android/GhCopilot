@@ -252,6 +252,12 @@ namespace GhCopilot.Core.Rhino
 
         [JsonPropertyName("code")]
         public string? Code { get; set; }
+
+        [JsonPropertyName("bimCategory")]
+        public string? BimCategory { get; set; }
+
+        [JsonPropertyName("autoLayer")]
+        public bool? AutoLayer { get; set; }
     }
 
     public sealed class RhinoActionValidationResult

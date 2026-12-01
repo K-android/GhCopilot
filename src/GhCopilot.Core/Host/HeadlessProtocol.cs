@@ -97,6 +97,9 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("dryRunSummary")]
         public string DryRunSummary { get; set; } = string.Empty;
+
+        [JsonPropertyName("liveScriptJson")]
+        public string? LiveScriptJson { get; set; }
     }
 
     public sealed class HeadlessEndpointInfo

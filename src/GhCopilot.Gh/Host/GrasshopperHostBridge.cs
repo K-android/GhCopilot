@@ -9,12 +9,16 @@ using GhCopilot.Core.Graph;
 using GhCopilot.Core.Host;
 using GhCopilot.Core.Index;
 using GhCopilot.Core.Llm;
+using GhCopilot.Core.Rhino;
 using GhCopilot.Core.Settings;
 using GhCopilot.Gh.Canvas;
 using GhCopilot.Gh.Index;
 using GhCopilot.UI;
 using Grasshopper;
 using Grasshopper.Kernel;
+using Grasshopper.Kernel.Special;
+using Rhino;
+using Rhino.DocObjects;
 
 namespace GhCopilot.Gh.Host
 {
@@ -22,7 +26,7 @@ namespace GhCopilot.Gh.Host
     /// Exposes live Grasshopper host state, preview actions, index management, recipes,
     /// multi-provider BYOK generation, and canvas awareness.
     /// </summary>
-    public sealed partial class GrasshopperHostBridge : IGrasshopperHostBridge, IGrasshopperFileBridge, IChatHostBridge, IHeadlessChatBridge
+    public sealed partial class GrasshopperHostBridge : IGrasshopperHostBridge, IGrasshopperFileBridge, IGrasshopperBakeBridge, IChatHostBridge, IHeadlessChatBridge
     {
         private readonly object _previewLock = new object();
         private readonly object _indexLock = new object();
@@ -558,6 +562,191 @@ namespace GhCopilot.Gh.Host
             status = localStatus;
             error = localErr;
             return ok;
+        }
+
+        public GhBakeResult BakeToRhino(string scope, string? targetLayer = null, string? bimCategory = null, bool autoLayer = true)
+        {
+            string normScope = (scope ?? "selected").Trim().ToLowerInvariant();
+            if (normScope != "selected" && normScope != "connected" && normScope != "document")
+                normScope = "selected";
+
+            var result = new GhBakeResult { Scope = normScope };
+            string uiErr = string.Empty;
+
+            UiThread.MutateActiveDocument(
+                doc =>
+                {
+                    RhinoDoc? rdoc = RhinoDoc.ActiveDoc;
+                    if (rdoc is null)
+                    {
+                        uiErr = "No active Rhino document is open for baking.";
+                        return;
+                    }
+
+                    var candidates = new List<IGH_DocumentObject>();
+                    if (normScope == "selected")
+                    {
+                        candidates.AddRange(doc.SelectedObjects());
+                    }
+                    else if (normScope == "connected")
+                    {
+                        var seeds = doc.SelectedObjects().ToList();
+                        if (seeds.Count == 0)
+                        {
+                            uiErr = "Select at least one component on the Grasshopper canvas to bake its connected graph.";
+                            return;
+                        }
+                        var visited = new HashSet<Guid>();
+                        var queue = new Queue<IGH_DocumentObject>();
+                        foreach (var s in seeds)
+                        {
+                            if (s != null && visited.Add(s.InstanceGuid)) queue.Enqueue(s);
+                        }
+
+                        IEnumerable<IGH_Param> EnumParams(IGH_DocumentObject obj)
+                        {
+                            if (obj is IGH_Param p) yield return p;
+                            else if (obj is IGH_Component comp)
+                            {
+                                foreach (var ip in comp.Params.Input) yield return ip;
+                                foreach (var op in comp.Params.Output) yield return op;
+                            }
+                        }
+
+                        while (queue.Count > 0)
+                        {
+                            var cur = queue.Dequeue();
+                            candidates.Add(cur);
+                            foreach (var prm in EnumParams(cur))
+                            {
+                                foreach (var src in prm.Sources)
+                                {
+                                    var owner = src.Attributes?.GetTopLevel?.DocObject ?? src;
+                                    if (owner != null && visited.Add(owner.InstanceGuid)) queue.Enqueue(owner);
+                                }
+                                foreach (var rec in prm.Recipients)
+                                {
+                                    var owner = rec.Attributes?.GetTopLevel?.DocObject ?? rec;
+                                    if (owner != null && visited.Add(owner.InstanceGuid)) queue.Enqueue(owner);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        candidates.AddRange(doc.Objects);
+                    }
+
+                    var bakeTargets = new List<IGH_BakeAwareObject>();
+                    foreach (var obj in candidates)
+                    {
+                        if (obj is null || obj is GH_Group) continue;
+                        if (obj is IGH_BakeAwareObject bakeObj && bakeObj.IsBakeCapable)
+                        {
+                            if (normScope != "selected" && obj is IGH_PreviewObject prevObj && prevObj.Hidden)
+                                continue;
+                            bakeTargets.Add(bakeObj);
+                        }
+                    }
+
+                    if (bakeTargets.Count == 0)
+                    {
+                        result.Warnings.Add(normScope == "selected"
+                            ? "No selected Grasshopper components contain bakeable geometry."
+                            : "No preview-visible Grasshopper objects matched the selected bake scope.");
+                        result.Summary = result.Warnings[0];
+                        return;
+                    }
+
+                    var layerSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    uint undoSerial = rdoc.BeginUndoRecord($"Mantis GH Bake ({normScope})");
+                    try
+                    {
+                        foreach (var bakeObj in bakeTargets)
+                        {
+                            if (!(bakeObj is IGH_DocumentObject docObj)) continue;
+                            string label = string.IsNullOrWhiteSpace(docObj.NickName) ? docObj.Name : docObj.NickName;
+                            BimLayerAssignment layerInfo = autoLayer
+                                ? BimAutoLayerRouter.Resolve(bimCategory, label + " " + docObj.Name, targetLayer, null)
+                                : new BimLayerAssignment
+                                {
+                                    LayerPath = string.IsNullOrWhiteSpace(targetLayer) ? "BIM::A-GENM" : targetLayer!.Trim(),
+                                    BimCategory = string.IsNullOrWhiteSpace(bimCategory) ? "Generic Models" : bimCategory!.Trim(),
+                                    ColorRgb = new[] { 107, 114, 128 }
+                                };
+
+                            int layerIdx = EnsureRhinoLayer(rdoc, layerInfo.LayerPath, layerInfo.ColorRgb);
+                            var attrs = rdoc.CreateDefaultAttributes();
+                            if (layerIdx >= 0) attrs.LayerIndex = layerIdx;
+                            if (!string.IsNullOrWhiteSpace(label)) attrs.Name = label;
+                            attrs.SetUserString(BimRoundTripMetadata.KeyCategory, layerInfo.BimCategory);
+                            attrs.SetUserString(BimRoundTripMetadata.KeySyncId, Guid.NewGuid().ToString("N").Substring(0, 12));
+                            attrs.SetUserString("BIM_SourceGhComponent", docObj.Name ?? label);
+
+                            var bakedIds = new List<Guid>();
+                            bakeObj.BakeGeometry(rdoc, attrs, bakedIds);
+                            if (bakedIds.Count > 0)
+                            {
+                                layerSet.Add(layerInfo.LayerPath);
+                                foreach (Guid bid in bakedIds)
+                                {
+                                    result.BakedObjectIds.Add(bid.ToString());
+                                }
+                            }
+                        }
+                        rdoc.Views?.Redraw();
+                    }
+                    finally
+                    {
+                        if (undoSerial > 0) rdoc.EndUndoRecord(undoSerial);
+                    }
+
+                    result.BakedCount = result.BakedObjectIds.Count;
+                    result.TargetLayers = layerSet.OrderBy(l => l, StringComparer.OrdinalIgnoreCase).ToList();
+                    result.Ok = result.BakedCount > 0;
+                    result.Summary = result.Ok
+                        ? $"Baked {result.BakedCount} object(s) from Grasshopper ({normScope}) into layer(s): {string.Join(", ", result.TargetLayers)}"
+                        : "Selected components produced 0 bakeable Rhino objects.";
+                },
+                err => uiErr = err);
+
+            if (!string.IsNullOrWhiteSpace(uiErr))
+            {
+                result.Ok = false;
+                result.Summary = uiErr;
+                result.Warnings.Add(uiErr);
+            }
+            return result;
+        }
+
+        private static int EnsureRhinoLayer(RhinoDoc doc, string layerPath, int[] colorRgb)
+        {
+            string[] segments = (layerPath ?? string.Empty).Split(new[] { "::" }, StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 0) return -1;
+            Guid parentId = Guid.Empty;
+            string cur = string.Empty;
+            int idx = -1;
+            for (int i = 0; i < segments.Length; i++)
+            {
+                string seg = segments[i].Trim();
+                if (string.IsNullOrEmpty(seg)) return -1;
+                cur = string.IsNullOrEmpty(cur) ? seg : cur + "::" + seg;
+                idx = doc.Layers.FindByFullPath(cur, -1);
+                if (idx < 0)
+                {
+                    var layer = new Layer { Name = seg };
+                    if (parentId != Guid.Empty) layer.ParentLayerId = parentId;
+                    if (i == segments.Length - 1 && colorRgb != null && colorRgb.Length >= 3)
+                    {
+                        layer.Color = System.Drawing.Color.FromArgb(colorRgb[0], colorRgb[1], colorRgb[2]);
+                    }
+                    idx = doc.Layers.Add(layer);
+                    if (idx < 0) return -1;
+                }
+                Layer l = doc.Layers.FindIndex(idx);
+                parentId = l != null ? l.Id : Guid.Empty;
+            }
+            return idx;
         }
     }
 }

@@ -2235,6 +2235,13 @@ namespace GhCopilot.Rhino.Host
         private ObjectAttributes BuildAttributes(RhinoDoc doc, RhinoActionOp op, RhinoExecutionResult result)
         {
             ObjectAttributes attrs = doc.CreateDefaultAttributes();
+            bool allowAutoLayer = op.AutoLayer ?? true;
+            BimLayerAssignment? autoAssign = null;
+            if (allowAutoLayer && (!string.IsNullOrWhiteSpace(op.BimCategory) || (string.IsNullOrWhiteSpace(op.Layer) && !string.IsNullOrWhiteSpace(op.Name))))
+            {
+                autoAssign = BimAutoLayerRouter.Resolve(op.BimCategory, op.Name, op.Layer, null);
+            }
+
             if (!string.IsNullOrWhiteSpace(op.Layer))
             {
                 int layerIdx = EnsureLayer(doc, op.Layer!.Trim(), null, null);
@@ -2245,6 +2252,23 @@ namespace GhCopilot.Rhino.Host
                 else
                 {
                     result.Warnings.Add($"Could not resolve or create layer '{op.Layer}'.");
+                }
+            }
+            else if (autoAssign != null && (autoAssign.MatchedRule || !string.IsNullOrWhiteSpace(op.BimCategory)))
+            {
+                int layerIdx = EnsureLayer(doc, autoAssign.LayerPath, autoAssign.ColorRgb, true);
+                if (layerIdx >= 0)
+                {
+                    attrs.LayerIndex = layerIdx;
+                }
+            }
+
+            if (autoAssign != null && (autoAssign.MatchedRule || !string.IsNullOrWhiteSpace(op.BimCategory)))
+            {
+                attrs.SetUserString(BimRoundTripMetadata.KeyCategory, autoAssign.BimCategory);
+                if (string.IsNullOrWhiteSpace(attrs.GetUserString(BimRoundTripMetadata.KeySyncId)))
+                {
+                    attrs.SetUserString(BimRoundTripMetadata.KeySyncId, Guid.NewGuid().ToString("N").Substring(0, 12));
                 }
             }
 

@@ -110,7 +110,9 @@ namespace GhCopilot.Rhino.Host
             string requestedModeNorm = (request?.Mode ?? string.Empty).Trim().ToLowerInvariant();
             bool allowEmptyPrompt = requestedModeNorm == "rhino_context"
                 || requestedModeNorm == "preview_accept"
-                || requestedModeNorm == "preview_reject";
+                || requestedModeNorm == "preview_reject"
+                || requestedModeNorm == "live_script_list"
+                || requestedModeNorm == "gh_bake";
             if (request is null || (!allowEmptyPrompt && string.IsNullOrWhiteSpace(request.Prompt)))
             {
                 var emptyErr = new HeadlessPromptResponse
@@ -186,6 +188,163 @@ namespace GhCopilot.Rhino.Host
                     Explanation = ctxJson,
                     Host = host
                 };
+            }
+
+            if (requestedModeNorm == "live_script_list")
+            {
+                string jsonOut = "{}";
+                RhinoApp.InvokeOnUiThread((Action)(() =>
+                {
+                    var scripts = RhinoLiveScriptManager.ListLiveScripts(RhinoDoc.ActiveDoc);
+                    jsonOut = JsonSerializer.Serialize(new { ok = true, scripts });
+                }));
+                return new HeadlessPromptResponse
+                {
+                    Status = "ok",
+                    Summary = jsonOut,
+                    Explanation = jsonOut,
+                    Host = host
+                };
+            }
+
+            if (requestedModeNorm == "live_script_run" || requestedModeNorm == "live_script_save")
+            {
+                LiveScriptRunResult runRes = new LiveScriptRunResult { Ok = false, Error = "Live Script payload empty." };
+                try
+                {
+                    using JsonDocument pDoc = JsonDocument.Parse(request.Prompt);
+                    JsonElement root = pDoc.RootElement;
+                    if (requestedModeNorm == "live_script_save")
+                    {
+                        var def = JsonSerializer.Deserialize<LiveScriptDefinition>(request.Prompt, JsonOptions);
+                        if (def != null)
+                        {
+                            RhinoApp.InvokeOnUiThread((Action)(() =>
+                            {
+                                runRes = RhinoLiveScriptManager.SaveAndRun(RhinoDoc.ActiveDoc, def);
+                            }));
+                        }
+                    }
+                    else
+                    {
+                        string id = root.TryGetProperty("id", out JsonElement idEl) ? (idEl.GetString() ?? string.Empty) : string.Empty;
+                        var updates = new System.Collections.Generic.Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+                        if (root.TryGetProperty("params", out JsonElement pEl) && pEl.ValueKind == JsonValueKind.Object)
+                        {
+                            foreach (var prop in pEl.EnumerateObject())
+                            {
+                                updates[prop.Name] = prop.Value.Clone();
+                            }
+                        }
+                        RhinoApp.InvokeOnUiThread((Action)(() =>
+                        {
+                            runRes = RhinoLiveScriptManager.UpdateAndRun(RhinoDoc.ActiveDoc, id, updates);
+                        }));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    runRes = new LiveScriptRunResult { Ok = false, Error = ex.Message };
+                }
+
+                string lsJson = runRes.Definition != null ? LiveScriptCodec.Serialize(runRes.Definition) : string.Empty;
+                string payloadJson = JsonSerializer.Serialize(new
+                {
+                    ok = runRes.Ok,
+                    script = runRes.Definition,
+                    createdCount = runRes.CreatedCount,
+                    stdout = runRes.Stdout,
+                    error = runRes.Error
+                });
+                var respObj = new HeadlessPromptResponse
+                {
+                    Status = runRes.Ok ? "ok" : "error",
+                    Summary = payloadJson,
+                    Explanation = payloadJson,
+                    ObjectsCreated = runRes.CreatedCount,
+                    Host = host,
+                    LiveScriptJson = lsJson
+                };
+                if (!runRes.Ok && !string.IsNullOrWhiteSpace(runRes.Error)) respObj.Errors.Add(runRes.Error);
+                return respObj;
+            }
+
+            if (requestedModeNorm == "live_script_delete")
+            {
+                bool deleted = false;
+                int delObjs = 0;
+                try
+                {
+                    using JsonDocument pDoc = JsonDocument.Parse(request.Prompt);
+                    JsonElement root = pDoc.RootElement;
+                    string id = root.TryGetProperty("id", out JsonElement idEl) ? (idEl.GetString() ?? string.Empty) : string.Empty;
+                    bool delGeom = !root.TryGetProperty("deleteGeometry", out JsonElement dgEl) || dgEl.ValueKind != JsonValueKind.False;
+                    RhinoApp.InvokeOnUiThread((Action)(() =>
+                    {
+                        deleted = RhinoLiveScriptManager.Delete(RhinoDoc.ActiveDoc, id, delGeom, out delObjs);
+                    }));
+                }
+                catch { }
+                string payloadJson = JsonSerializer.Serialize(new { ok = deleted, deletedObjects = delObjs });
+                return new HeadlessPromptResponse
+                {
+                    Status = deleted ? "ok" : "error",
+                    Summary = payloadJson,
+                    Explanation = payloadJson,
+                    Host = host
+                };
+            }
+
+            if (requestedModeNorm == "gh_bake")
+            {
+                IGrasshopperHostBridge? ghBridge = CopilotHostRegistry.GrasshopperBridge;
+                if (ghBridge is null)
+                {
+                    ghBridge = await EnsureGrasshopperLoadedAsync(cancellationToken).ConfigureAwait(false);
+                }
+                if (!(ghBridge is IGrasshopperBakeBridge bakeBridge))
+                {
+                    var noBake = new HeadlessPromptResponse
+                    {
+                        Status = "error",
+                        Summary = "Grasshopper Bake bridge is unavailable. Open Grasshopper first.",
+                        Host = host
+                    };
+                    noBake.Errors.Add(noBake.Summary);
+                    return noBake;
+                }
+
+                string scope = "selected";
+                string? targetLayer = null;
+                string? bimCat = null;
+                bool autoLayer = true;
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(request.Prompt))
+                    {
+                        using JsonDocument pDoc = JsonDocument.Parse(request.Prompt);
+                        JsonElement root = pDoc.RootElement;
+                        if (root.TryGetProperty("scope", out JsonElement sEl) && sEl.ValueKind == JsonValueKind.String) scope = sEl.GetString() ?? "selected";
+                        if (root.TryGetProperty("layer", out JsonElement lEl) && lEl.ValueKind == JsonValueKind.String) targetLayer = lEl.GetString();
+                        if (root.TryGetProperty("bimCategory", out JsonElement cEl) && cEl.ValueKind == JsonValueKind.String) bimCat = cEl.GetString();
+                        if (root.TryGetProperty("autoLayer", out JsonElement aEl) && aEl.ValueKind == JsonValueKind.False) autoLayer = false;
+                    }
+                }
+                catch { }
+
+                GhBakeResult bakeRes = bakeBridge.BakeToRhino(scope, targetLayer, bimCat, autoLayer);
+                string bakeJson = JsonSerializer.Serialize(bakeRes);
+                var outResp = new HeadlessPromptResponse
+                {
+                    Status = bakeRes.Ok ? "ok" : "error",
+                    Summary = bakeJson,
+                    Explanation = bakeRes.Summary,
+                    ObjectsCreated = bakeRes.BakedCount,
+                    Host = host
+                };
+                if (bakeRes.Warnings.Count > 0) outResp.Warnings.AddRange(bakeRes.Warnings);
+                if (!bakeRes.Ok && !string.IsNullOrWhiteSpace(bakeRes.Summary)) outResp.Errors.Add(bakeRes.Summary);
+                return outResp;
             }
 
             if (requestedModeNorm == "rhino_ops")
@@ -608,7 +767,8 @@ namespace GhCopilot.Rhino.Host
                 DiffPreviewSummary = resp.DiffPreviewSummary ?? string.Empty,
                 BackupFilePath = resp.BackupFilePath ?? string.Empty,
                 SavedFilePaths = resp.SavedFilePaths ?? new System.Collections.Generic.List<string>(),
-                DryRunSummary = resp.DryRunSummary ?? string.Empty
+                DryRunSummary = resp.DryRunSummary ?? string.Empty,
+                LiveScriptJson = resp.LiveScriptJson
             };
 
             if (!resp.IsSuccess && !string.IsNullOrWhiteSpace(resp.StatusLine))
