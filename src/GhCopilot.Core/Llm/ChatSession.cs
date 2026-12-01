@@ -127,6 +127,36 @@ namespace GhCopilot.Core.Llm
             }
         }
 
+        public (int BeforeTokens, int AfterTokens, int FoldedCount) ForceCompact(int keepRecentTurns = 1)
+        {
+            int before = EstimatedContextTokens;
+            int keepMsgs = Math.Max(0, keepRecentTurns) * 2;
+            int foldedNow = 0;
+
+            while (_messages.Count > keepMsgs && _messages.Count >= 2)
+            {
+                _foldedTurns++;
+                foldedNow++;
+                WasLastTurnCompressed = true;
+                _summaryLines.Add("user: " + Excerpt(_messages[0].Content)
+                    + " | assistant: " + Excerpt(_messages[1].Content));
+                _messages.RemoveRange(0, 2);
+                string header = "COMPACTED SUMMARY (" + _foldedTurns.ToString(CultureInfo.InvariantCulture)
+                    + " archived turns):\n";
+                while (_summaryLines.Count > 1 && header.Length + string.Join("\n", _summaryLines).Length > MaxSummaryCharacters)
+                {
+                    _summaryLines.RemoveAt(0);
+                }
+                Summary = header + string.Join("\n", _summaryLines);
+                if (Summary.Length > MaxSummaryCharacters)
+                {
+                    Summary = Summary.Substring(0, MaxSummaryCharacters);
+                }
+            }
+
+            return (before, EstimatedContextTokens, foldedNow);
+        }
+
         public void Clear()
         {
             _messages.Clear();

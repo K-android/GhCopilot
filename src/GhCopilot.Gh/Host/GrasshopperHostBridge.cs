@@ -26,7 +26,7 @@ namespace GhCopilot.Gh.Host
     /// Exposes live Grasshopper host state, preview actions, index management, recipes,
     /// multi-provider BYOK generation, and canvas awareness.
     /// </summary>
-    public sealed partial class GrasshopperHostBridge : IGrasshopperHostBridge, IGrasshopperFileBridge, IGrasshopperBakeBridge, IChatHostBridge, IHeadlessChatBridge
+    public sealed partial class GrasshopperHostBridge : IGrasshopperHostBridge, IGrasshopperFileBridge, IGrasshopperBakeBridge, IGrasshopperCanvasOrganizerBridge, IChatHostBridge, IHeadlessChatBridge
     {
         private readonly object _previewLock = new object();
         private readonly object _indexLock = new object();
@@ -747,6 +747,152 @@ namespace GhCopilot.Gh.Host
                 parentId = l != null ? l.Id : Guid.Empty;
             }
             return idx;
+        }
+
+        public GhOrganizeResult CreateCanvasZoneOrLock(string kind, string name)
+        {
+            bool isLock = string.Equals((kind ?? string.Empty).Trim(), "lock", StringComparison.OrdinalIgnoreCase);
+            string cleanName = string.IsNullOrWhiteSpace(name)
+                ? (isLock ? "Protected Region" : "Workspace")
+                : name!.Trim();
+            string tag = isLock ? $"[LOCK] {cleanName}" : $"[ZONE] {cleanName}";
+            var result = new GhOrganizeResult();
+            string uiErr = string.Empty;
+
+            UiThread.MutateActiveDocument(
+                doc =>
+                {
+                    var selected = doc.SelectedObjects()
+                        .Where(o => o != null && !(o is GH_Group))
+                        .ToList();
+                    if (selected.Count == 0)
+                    {
+                        uiErr = $"Select at least one component on the Grasshopper canvas to wrap in {tag}.";
+                        return;
+                    }
+
+                    var grp = new GH_Group();
+                    grp.CreateAttributes();
+                    grp.NickName = tag;
+                    grp.Border = GH_GroupBorder.Box;
+                    grp.Colour = isLock
+                        ? System.Drawing.Color.FromArgb(115, 239, 68, 68)
+                        : System.Drawing.Color.FromArgb(95, 20, 184, 166);
+                    doc.AddObject(grp, false);
+                    doc.UndoUtil.RecordAddObjectEvent($"Mantis Create {tag}", grp);
+
+                    foreach (var obj in selected)
+                    {
+                        grp.AddObject(obj.InstanceGuid);
+                        if (isLock && obj is IGH_ActiveObject activeObj)
+                        {
+                            activeObj.Locked = activeObj.Locked; // Keep computing while protecting from AI edits
+                        }
+                    }
+                    grp.ExpireCaches();
+                    Instances.ActiveCanvas?.Refresh();
+
+                    result.Ok = true;
+                    result.GroupsCreated = 1;
+                    result.NodesGrouped = selected.Count;
+                    result.Summary = $"Wrapped {selected.Count} component(s) in '{tag}'.";
+                },
+                err => uiErr = err);
+
+            if (!string.IsNullOrWhiteSpace(uiErr))
+            {
+                result.Ok = false;
+                result.Summary = uiErr;
+                result.Warnings.Add(uiErr);
+            }
+            return result;
+        }
+
+        public GhOrganizeResult OrganizeAndGroupCanvas(bool groupByStage = true)
+        {
+            var result = new GhOrganizeResult();
+            string uiErr = string.Empty;
+
+            UiThread.MutateActiveDocument(
+                doc =>
+                {
+                    var alreadyGrouped = new HashSet<Guid>();
+                    foreach (GH_Group existing in doc.Objects.OfType<GH_Group>())
+                    {
+                        if (existing?.ObjectIDs == null) continue;
+                        foreach (Guid id in existing.ObjectIDs) alreadyGrouped.Add(id);
+                    }
+
+                    var loose = doc.Objects
+                        .Where(o => o != null && !(o is GH_Group) && !alreadyGrouped.Contains(o.InstanceGuid))
+                        .ToList();
+
+                    if (loose.Count == 0)
+                    {
+                        result.Ok = true;
+                        result.Summary = "All components on this canvas are already organized inside groups.";
+                        return;
+                    }
+
+                    var buckets = new Dictionary<string, (System.Drawing.Color Color, List<IGH_DocumentObject> Items)>
+                    {
+                        ["Inputs & Params"] = (System.Drawing.Color.FromArgb(90, 59, 130, 246), new List<IGH_DocumentObject>()),
+                        ["Scripts & Generators"] = (System.Drawing.Color.FromArgb(90, 139, 92, 246), new List<IGH_DocumentObject>()),
+                        ["Outputs & Display"] = (System.Drawing.Color.FromArgb(90, 16, 185, 129), new List<IGH_DocumentObject>()),
+                        ["Geometry & Logic"] = (System.Drawing.Color.FromArgb(90, 20, 184, 166), new List<IGH_DocumentObject>())
+                    };
+
+                    foreach (var obj in loose)
+                    {
+                        string objName = obj.Name ?? string.Empty;
+                        string cat = obj.Category ?? string.Empty;
+                        bool isInputOnly = obj is IGH_Param p && p.Sources.Count == 0;
+                        bool isOutputSink = (obj is IGH_Component c && c.Params.Output.All(o => o.Recipients.Count == 0)) ||
+                                            objName.IndexOf("Preview", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                            (obj is Grasshopper.Kernel.Special.GH_Panel pan && pan.Sources.Count > 0 && pan.Recipients.Count == 0);
+                        bool isScript = objName.IndexOf("Script", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                        objName.IndexOf("Python", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                        cat.IndexOf("Script", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        if (isScript) buckets["Scripts & Generators"].Items.Add(obj);
+                        else if (isInputOnly || string.Equals(cat, "Params", StringComparison.OrdinalIgnoreCase) && objName.IndexOf("Slider", StringComparison.OrdinalIgnoreCase) >= 0)
+                            buckets["Inputs & Params"].Items.Add(obj);
+                        else if (isOutputSink) buckets["Outputs & Display"].Items.Add(obj);
+                        else buckets["Geometry & Logic"].Items.Add(obj);
+                    }
+
+                    foreach (var kv in buckets)
+                    {
+                        if (kv.Value.Items.Count == 0) continue;
+                        var grp = new GH_Group();
+                        grp.CreateAttributes();
+                        grp.NickName = kv.Key;
+                        grp.Border = GH_GroupBorder.Box;
+                        grp.Colour = kv.Value.Color;
+                        doc.AddObject(grp, false);
+                        doc.UndoUtil.RecordAddObjectEvent("Mantis Auto-Group " + kv.Key, grp);
+                        foreach (var item in kv.Value.Items)
+                        {
+                            grp.AddObject(item.InstanceGuid);
+                            result.NodesGrouped++;
+                        }
+                        grp.ExpireCaches();
+                        result.GroupsCreated++;
+                    }
+
+                    Instances.ActiveCanvas?.Refresh();
+                    result.Ok = true;
+                    result.Summary = $"Organized {result.NodesGrouped} ungrouped component(s) into {result.GroupsCreated} group(s).";
+                },
+                err => uiErr = err);
+
+            if (!string.IsNullOrWhiteSpace(uiErr))
+            {
+                result.Ok = false;
+                result.Summary = uiErr;
+                result.Warnings.Add(uiErr);
+            }
+            return result;
         }
     }
 }

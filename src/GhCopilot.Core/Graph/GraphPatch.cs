@@ -347,6 +347,9 @@ namespace GhCopilot.Core.Graph
         {
             public ComponentRecord Record = new ComponentRecord();
             public NodeSettings Settings = new NodeSettings();
+            public bool IsLocked;
+            public float X;
+            public float Y;
         }
 
         private sealed class StateWire
@@ -368,6 +371,13 @@ namespace GhCopilot.Core.Graph
             if (snapshot.Nodes == null || snapshot.Wires == null)
                 return Fail(result, "Snapshot nodes and wires must not be null.");
 
+            var lockedZones = (snapshot.Zones ?? new List<CanvasZoneBounds>())
+                .Where(z => z != null && string.Equals(z.Kind, "locked", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            var workspaceZones = (snapshot.Zones ?? new List<CanvasZoneBounds>())
+                .Where(z => z != null && string.Equals(z.Kind, "workspace", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
             var records = new Dictionary<string, ComponentRecord>(StringComparer.Ordinal);
             foreach (ComponentRecord record in shortlist)
             {
@@ -385,6 +395,7 @@ namespace GhCopilot.Core.Graph
                 if (node == null || !ValidId(node.Id) || !usedIds.Add(node.Id) ||
                     node.Name == null || !ValidPorts(node.Inputs) || !ValidPorts(node.Outputs))
                     return Fail(result, "Snapshot contains null, duplicate or invalid node metadata.");
+                bool insideLockedZone = lockedZones.Any(z => z.ContainsPoint(node.X, node.Y));
                 nodes.Add(node.Id, new StateNode
                 {
                     Record = new ComponentRecord
@@ -398,7 +409,10 @@ namespace GhCopilot.Core.Graph
                         Inputs = node.Inputs,
                         Outputs = node.Outputs
                     },
-                    Settings = Merge(null, node.Settings)
+                    Settings = Merge(null, node.Settings),
+                    IsLocked = node.IsLocked || insideLockedZone,
+                    X = node.X,
+                    Y = node.Y
                 });
             }
 
@@ -416,15 +430,22 @@ namespace GhCopilot.Core.Graph
             for (int i = 0; i < patch.Ops.Count; i++)
             {
                 GraphPatchOp op = patch.Ops[i];
-                string? error = ValidateOperation(op, nodes, usedIds, wires, records);
+                string? error = ValidateOperation(op, nodes, usedIds, wires, records, lockedZones, workspaceZones, snapshot.AllowReadingLockedOutputs);
                 if (error != null)
                     return Fail(result, $"Op {i}: {error}");
             }
             return result;
         }
 
-        private static string? ValidateOperation(GraphPatchOp? op, Dictionary<string, StateNode> nodes,
-            HashSet<string> usedIds, List<StateWire> wires, Dictionary<string, ComponentRecord> shortlist)
+        private static string? ValidateOperation(
+            GraphPatchOp? op,
+            Dictionary<string, StateNode> nodes,
+            HashSet<string> usedIds,
+            List<StateWire> wires,
+            Dictionary<string, ComponentRecord> shortlist,
+            List<CanvasZoneBounds> lockedZones,
+            List<CanvasZoneBounds> workspaceZones,
+            bool allowReadingLockedOutputs)
         {
             if (op == null || op.Op == null) return "Operation and op must not be null.";
             switch (op.Op)
@@ -437,11 +458,15 @@ namespace GhCopilot.Core.Graph
                     if (!ValidId(node.Id) || usedIds.Contains(node.Id)) return "Node id must be valid and unique across the snapshot and patch.";
                     if (!ValidId(node.Ref) || !shortlist.TryGetValue(node.Ref, out ComponentRecord? record))
                         return $"Unknown shortlist ref '{node.Ref}'.";
+                    if (lockedZones.Any(z => z.ContainsPoint(node.X, node.Y)))
+                        return $"Cannot place node '{node.Id}' inside a [LOCK] zone.";
+                    if (workspaceZones.Count > 0 && !(node.X == 0f && node.Y == 0f) && !workspaceZones.Any(z => z.ContainsPoint(node.X, node.Y)))
+                        return $"Cannot place node '{node.Id}' outside active [ZONE] workspace bounds.";
                     // Reuse existing coordinate/ref validation without imposing a size cap on the old canvas.
                     ValidationResult placement = GraphValidator.Validate(
                         new GraphSpec { Nodes = new List<NodeSpec> { node } }, shortlist);
                     if (!placement.IsValid) return string.Join("; ", placement.Errors.Select(e => e.Message));
-                    var state = new StateNode { Record = record, Settings = Merge(null, node.Settings) };
+                    var state = new StateNode { Record = record, Settings = Merge(null, node.Settings), X = node.X, Y = node.Y };
                     string? error = ValidateSettings(state, node.Settings, requireSettings: false);
                     if (error != null) return error;
                     MaterializeSliderDefaults(state);
@@ -452,7 +477,11 @@ namespace GhCopilot.Core.Graph
                 case "delete_node":
                     if (!ValidId(op.NodeId) || op.Node != null || op.Settings != null || op.Wire != null)
                         return "delete_node requires only nodeId.";
-                    if (!nodes.Remove(op.NodeId!)) return $"Unknown node '{op.NodeId}'.";
+                    if (!nodes.TryGetValue(op.NodeId!, out StateNode? delState)) return $"Unknown node '{op.NodeId}'.";
+                    if (delState.IsLocked) return $"Cannot delete locked node '{op.NodeId}'.";
+                    if (workspaceZones.Count > 0 && !workspaceZones.Any(z => z.ContainsPoint(delState.X, delState.Y)))
+                        return $"Cannot delete node '{op.NodeId}' outside active [ZONE] workspace bounds.";
+                    nodes.Remove(op.NodeId!);
                     wires.RemoveAll(w => w.From == op.NodeId || w.To == op.NodeId);
                     return null;
                 case "set_param":
@@ -460,7 +489,10 @@ namespace GhCopilot.Core.Graph
                     if (!ValidId(op.NodeId) || op.Node != null || op.Wire != null || op.Settings == null)
                         return "set_param requires only nodeId and non-null settings.";
                     if (!nodes.TryGetValue(op.NodeId!, out StateNode? state)) return $"Unknown node '{op.NodeId}'.";
-                    var changed = new StateNode { Record = state.Record, Settings = Merge(state.Settings, op.Settings) };
+                    if (state.IsLocked) return $"Cannot modify parameters/settings of locked node '{op.NodeId}'.";
+                    if (workspaceZones.Count > 0 && !workspaceZones.Any(z => z.ContainsPoint(state.X, state.Y)))
+                        return $"Cannot modify node '{op.NodeId}' outside active [ZONE] workspace bounds.";
+                    var changed = new StateNode { Record = state.Record, Settings = Merge(state.Settings, op.Settings), IsLocked = state.IsLocked, X = state.X, Y = state.Y };
                     string? error = ValidateSettings(changed, op.Settings, requireSettings: true);
                     if (error != null) return error;
                     MaterializeSliderDefaults(changed);
@@ -477,6 +509,20 @@ namespace GhCopilot.Core.Graph
                         return "Wire endpoints and port names must not be null; node IDs must be valid.";
                     if (!nodes.TryGetValue(wire.FromNode, out StateNode? source) ||
                         !nodes.TryGetValue(wire.ToNode, out StateNode? target)) return "Wire references an unknown node.";
+                    if (op.Op == "unwire")
+                    {
+                        if (source.IsLocked || target.IsLocked)
+                            return $"Cannot disconnect wires attached to locked node '{(source.IsLocked ? wire.FromNode : wire.ToNode)}'.";
+                    }
+                    else
+                    {
+                        if (target.IsLocked)
+                            return $"Cannot rewire inputs of locked node '{wire.ToNode}'.";
+                        if (source.IsLocked && !allowReadingLockedOutputs)
+                            return $"Reading outputs of locked node '{wire.FromNode}' is disabled by lock policy.";
+                        if (workspaceZones.Count > 0 && !workspaceZones.Any(z => z.ContainsPoint(target.X, target.Y)))
+                            return $"Cannot wire into target node '{wire.ToNode}' outside active [ZONE] workspace bounds.";
+                    }
                     bool sourceStandalone = source.Record.IsStandaloneParam || string.Equals(source.Record.Name, "Panel", StringComparison.OrdinalIgnoreCase);
                     bool targetStandalone = target.Record.IsStandaloneParam || string.Equals(target.Record.Name, "Panel", StringComparison.OrdinalIgnoreCase);
                     int from = ResolvePort(source.Record.Outputs, wire.FromParam, sourceStandalone);

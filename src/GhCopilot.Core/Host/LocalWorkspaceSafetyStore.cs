@@ -13,6 +13,41 @@ namespace GhCopilot.Core.Host
     /// </summary>
     public static class LocalWorkspaceSafetyStore
     {
+        private static readonly object GrantLock = new object();
+        private static readonly HashSet<string> SessionApprovedRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        public static void GrantTemporaryPathAccess(string? pathOrDirectory)
+        {
+            if (string.IsNullOrWhiteSpace(pathOrDirectory)) return;
+            string full = Path.GetFullPath(pathOrDirectory!.Trim().Trim('"'));
+            string dir = Path.HasExtension(full) ? (Path.GetDirectoryName(full) ?? full) : full;
+            if (IsProtectedSystemDirectory(full) || IsProtectedSystemDirectory(dir))
+            {
+                throw new InvalidOperationException($"Refusing to grant access inside protected system directory '{dir}'.");
+            }
+            lock (GrantLock)
+            {
+                SessionApprovedRoots.Add(dir);
+            }
+        }
+
+        private static bool IsProtectedSystemDirectory(string fullPath)
+        {
+            string[] blockedRoots =
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
+            };
+            foreach (string blocked in blockedRoots)
+            {
+                if (!string.IsNullOrWhiteSpace(blocked) && IsUnderRoot(fullPath, blocked))
+                    return true;
+            }
+            return false;
+        }
+
         public static string BackupsRootDir => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "BIMCommandCenter",
@@ -247,20 +282,9 @@ namespace GhCopilot.Core.Host
 
         private static void ValidateAllowedAbsolutePath(string fullPath, string? extraAllowedRoot)
         {
-            string[] blockedRoots =
+            if (IsProtectedSystemDirectory(fullPath))
             {
-                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
-            };
-
-            foreach (string blocked in blockedRoots)
-            {
-                if (!string.IsNullOrWhiteSpace(blocked) && IsUnderRoot(fullPath, blocked))
-                {
-                    throw new InvalidOperationException($"Refusing to write inside protected system directory '{blocked}'.");
-                }
+                throw new InvalidOperationException($"Refusing to write inside protected system directory for '{fullPath}'.");
             }
 
             var allowedRoots = new List<string>
@@ -276,14 +300,19 @@ namespace GhCopilot.Core.Host
             if (!string.IsNullOrWhiteSpace(extraAllowedRoot))
                 allowedRoots.Add(extraAllowedRoot!);
 
+            lock (GrantLock)
+            {
+                allowedRoots.AddRange(SessionApprovedRoots);
+            }
+
             foreach (string root in allowedRoots)
             {
                 if (!string.IsNullOrWhiteSpace(root) && IsUnderRoot(fullPath, root))
                     return;
             }
 
-            throw new InvalidOperationException(
-                $"Output path '{fullPath}' is outside user/workspace directories. Save under UserProfile, Temp, active document folder, or omit path to use '{ExportsRootDir}'.");
+            throw new UnauthorizedAccessException(
+                $"PERMISSION_REQUIRED|{fullPath}|Output path '{fullPath}' is outside user/workspace directories. Grant temporary permission or save under '{ExportsRootDir}'.");
         }
 
         private static bool IsUnderRoot(string candidatePath, string rootPath)

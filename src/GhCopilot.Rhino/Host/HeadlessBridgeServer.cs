@@ -112,7 +112,10 @@ namespace GhCopilot.Rhino.Host
                 || requestedModeNorm == "preview_accept"
                 || requestedModeNorm == "preview_reject"
                 || requestedModeNorm == "live_script_list"
-                || requestedModeNorm == "gh_bake";
+                || requestedModeNorm == "gh_bake"
+                || requestedModeNorm == "rhino_cleanup"
+                || requestedModeNorm == "gh_organize"
+                || requestedModeNorm == "compact_session";
             if (request is null || (!allowEmptyPrompt && string.IsNullOrWhiteSpace(request.Prompt)))
             {
                 var emptyErr = new HeadlessPromptResponse
@@ -345,6 +348,188 @@ namespace GhCopilot.Rhino.Host
                 if (bakeRes.Warnings.Count > 0) outResp.Warnings.AddRange(bakeRes.Warnings);
                 if (!bakeRes.Ok && !string.IsNullOrWhiteSpace(bakeRes.Summary)) outResp.Errors.Add(bakeRes.Summary);
                 return outResp;
+            }
+
+            if (requestedModeNorm == "rhino_cleanup")
+            {
+                bool applyFixes = false;
+                bool remDup = true, remSliver = true, healOpen = false, autoLayer = true, purgeEmpty = true;
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(request.Prompt))
+                    {
+                        using JsonDocument pDoc = JsonDocument.Parse(request.Prompt);
+                        JsonElement root = pDoc.RootElement;
+                        if (root.TryGetProperty("applyFixes", out JsonElement aEl)) applyFixes = aEl.ValueKind == JsonValueKind.True;
+                        if (root.TryGetProperty("removeDuplicates", out JsonElement dEl)) remDup = dEl.ValueKind != JsonValueKind.False;
+                        if (root.TryGetProperty("removeSlivers", out JsonElement sEl)) remSliver = sEl.ValueKind != JsonValueKind.False;
+                        if (root.TryGetProperty("healOpenBreps", out JsonElement hEl)) healOpen = hEl.ValueKind == JsonValueKind.True;
+                        if (root.TryGetProperty("autoLayerDefaults", out JsonElement lEl)) autoLayer = lEl.ValueKind != JsonValueKind.False;
+                        if (root.TryGetProperty("purgeEmptyLayers", out JsonElement pEl)) purgeEmpty = pEl.ValueKind != JsonValueKind.False;
+                    }
+                }
+                catch { }
+
+                RhinoCleanupReport cleanReport = new RhinoCleanupReport();
+                RhinoApp.InvokeOnUiThread((Action)(() =>
+                {
+                    cleanReport = RhinoModelCleanupService.AuditOrClean(
+                        RhinoDoc.ActiveDoc, applyFixes, remDup, remSliver, healOpen, autoLayer, purgeEmpty);
+                }));
+                string cleanJson = JsonSerializer.Serialize(cleanReport);
+                return new HeadlessPromptResponse
+                {
+                    Status = cleanReport.Ok ? "ok" : "error",
+                    Summary = cleanJson,
+                    Explanation = cleanReport.Summary,
+                    ObjectsModified = cleanReport.FixedCount,
+                    BackupFilePath = cleanReport.BackupFilePath,
+                    Host = host
+                };
+            }
+
+            if (requestedModeNorm == "rhino_select_objects")
+            {
+                int selectedCount = 0;
+                try
+                {
+                    using JsonDocument pDoc = JsonDocument.Parse(request.Prompt);
+                    if (pDoc.RootElement.TryGetProperty("objectIds", out JsonElement idsEl) && idsEl.ValueKind == JsonValueKind.Array)
+                    {
+                        var guids = new System.Collections.Generic.List<Guid>();
+                        foreach (JsonElement idItem in idsEl.EnumerateArray())
+                        {
+                            if (Guid.TryParse(idItem.GetString(), out Guid parsed)) guids.Add(parsed);
+                        }
+                        RhinoApp.InvokeOnUiThread((Action)(() =>
+                        {
+                            RhinoDoc? doc = RhinoDoc.ActiveDoc;
+                            if (doc == null) return;
+                            doc.Objects.UnselectAll();
+                            global::Rhino.Geometry.BoundingBox unionBox = global::Rhino.Geometry.BoundingBox.Unset;
+                            foreach (Guid g in guids)
+                            {
+                                global::Rhino.DocObjects.RhinoObject? obj = doc.Objects.FindId(g);
+                                if (obj != null && !obj.IsDeleted)
+                                {
+                                    obj.Select(true);
+                                    selectedCount++;
+                                    var b = obj.Geometry?.GetBoundingBox(false) ?? global::Rhino.Geometry.BoundingBox.Unset;
+                                    if (b.IsValid)
+                                        unionBox = unionBox.IsValid ? global::Rhino.Geometry.BoundingBox.Union(unionBox, b) : b;
+                                }
+                            }
+                            if (selectedCount > 0 && unionBox.IsValid)
+                            {
+                                doc.Views?.ActiveView?.ActiveViewport?.ZoomBoundingBox(unionBox);
+                            }
+                            doc.Views?.Redraw();
+                        }));
+                    }
+                }
+                catch { }
+                return new HeadlessPromptResponse
+                {
+                    Status = selectedCount > 0 ? "ok" : "error",
+                    Summary = JsonSerializer.Serialize(new { ok = selectedCount > 0, selectedCount }),
+                    Explanation = selectedCount > 0 ? $"Selected & zoomed to {selectedCount} Rhino object(s)." : "No matching objects found.",
+                    Host = host
+                };
+            }
+
+            if (requestedModeNorm == "gh_organize")
+            {
+                IGrasshopperHostBridge? ghBridge = CopilotHostRegistry.GrasshopperBridge;
+                if (ghBridge is null)
+                {
+                    ghBridge = await EnsureGrasshopperLoadedAsync(cancellationToken).ConfigureAwait(false);
+                }
+                if (!(ghBridge is IGrasshopperCanvasOrganizerBridge orgBridge))
+                {
+                    var noOrg = new HeadlessPromptResponse
+                    {
+                        Status = "error",
+                        Summary = "Grasshopper canvas organizer bridge is unavailable. Open Grasshopper first.",
+                        Host = host
+                    };
+                    noOrg.Errors.Add(noOrg.Summary);
+                    return noOrg;
+                }
+
+                string orgAction = "group";
+                string orgName = string.Empty;
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(request.Prompt))
+                    {
+                        using JsonDocument pDoc = JsonDocument.Parse(request.Prompt);
+                        JsonElement root = pDoc.RootElement;
+                        if (root.TryGetProperty("action", out JsonElement aEl) && aEl.ValueKind == JsonValueKind.String) orgAction = aEl.GetString() ?? "group";
+                        if (root.TryGetProperty("name", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String) orgName = nEl.GetString() ?? string.Empty;
+                    }
+                }
+                catch { }
+
+                GhOrganizeResult orgRes = (string.Equals(orgAction, "lock", StringComparison.OrdinalIgnoreCase) ||
+                                           string.Equals(orgAction, "zone", StringComparison.OrdinalIgnoreCase))
+                    ? orgBridge.CreateCanvasZoneOrLock(orgAction, orgName)
+                    : orgBridge.OrganizeAndGroupCanvas(true);
+                string orgJson = JsonSerializer.Serialize(orgRes);
+                var outResp = new HeadlessPromptResponse
+                {
+                    Status = orgRes.Ok ? "ok" : "error",
+                    Summary = orgJson,
+                    Explanation = orgRes.Summary,
+                    Host = host
+                };
+                if (orgRes.Warnings.Count > 0) outResp.Warnings.AddRange(orgRes.Warnings);
+                if (!orgRes.Ok && !string.IsNullOrWhiteSpace(orgRes.Summary)) outResp.Errors.Add(orgRes.Summary);
+                return outResp;
+            }
+
+            if (requestedModeNorm == "compact_session")
+            {
+                (int beforeTok, int afterTok, int folded) = CopilotHostRegistry.SharedSession.ForceCompact(1);
+                string cJson = JsonSerializer.Serialize(new
+                {
+                    ok = true,
+                    beforeTokens = beforeTok,
+                    afterTokens = afterTok,
+                    foldedTurns = folded,
+                    summaryLength = CopilotHostRegistry.SharedSession.Summary.Length
+                });
+                return new HeadlessPromptResponse
+                {
+                    Status = "ok",
+                    Summary = cJson,
+                    Explanation = $"Compacted Mantis Rhino/GH session: ~{beforeTok} -> ~{afterTok} tokens ({folded} turn(s) summarized).",
+                    Host = host
+                };
+            }
+
+            if (requestedModeNorm == "grant_path_permission")
+            {
+                bool granted = false;
+                string msg = string.Empty;
+                try
+                {
+                    using JsonDocument pDoc = JsonDocument.Parse(request.Prompt);
+                    string reqPath = pDoc.RootElement.TryGetProperty("path", out JsonElement pEl) ? (pEl.GetString() ?? string.Empty) : string.Empty;
+                    LocalWorkspaceSafetyStore.GrantTemporaryPathAccess(reqPath);
+                    granted = true;
+                    msg = $"Granted temporary session path access for '{reqPath}'.";
+                }
+                catch (Exception ex)
+                {
+                    msg = ex.Message;
+                }
+                return new HeadlessPromptResponse
+                {
+                    Status = granted ? "ok" : "error",
+                    Summary = JsonSerializer.Serialize(new { ok = granted, message = msg }),
+                    Explanation = msg,
+                    Host = host
+                };
             }
 
             if (requestedModeNorm == "rhino_ops")
@@ -768,7 +953,8 @@ namespace GhCopilot.Rhino.Host
                 BackupFilePath = resp.BackupFilePath ?? string.Empty,
                 SavedFilePaths = resp.SavedFilePaths ?? new System.Collections.Generic.List<string>(),
                 DryRunSummary = resp.DryRunSummary ?? string.Empty,
-                LiveScriptJson = resp.LiveScriptJson
+                LiveScriptJson = resp.LiveScriptJson,
+                CreatedObjectIds = resp.CreatedObjectIds ?? new System.Collections.Generic.List<string>()
             };
 
             if (!resp.IsSuccess && !string.IsNullOrWhiteSpace(resp.StatusLine))

@@ -6,6 +6,9 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using GhCopilot.Core.Eval;
+using GhCopilot.Core.Graph;
+using GhCopilot.Core.Host;
+using GhCopilot.Core.Index;
 using GhCopilot.Core.Llm;
 using GhCopilot.Core.Mcp;
 using GhCopilot.Core.Rhino;
@@ -339,6 +342,155 @@ namespace GhCopilot.Tests
 
             string libPy = LiveScriptCodec.BuildLibraryExportPython(roundTripped);
             Assert.Contains("# @bimcc-live-script:", libPy, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GraphPatchValidator_BlocksLockedNodesAndEnforcesWorkspaceZones()
+        {
+            var shortlist = new List<ComponentRecord>
+            {
+                new ComponentRecord
+                {
+                    ShortId = "slider",
+                    Name = "Number Slider",
+                    Outputs = new List<ParamRecord> { new ParamRecord { Name = "Number", TypeName = "Number" } }
+                },
+                new ComponentRecord
+                {
+                    ShortId = "add",
+                    Name = "Addition",
+                    Inputs = new List<ParamRecord>
+                    {
+                        new ParamRecord { Name = "A", TypeName = "Number" },
+                        new ParamRecord { Name = "B", TypeName = "Number" }
+                    },
+                    Outputs = new List<ParamRecord> { new ParamRecord { Name = "Result", TypeName = "Number" } }
+                }
+            };
+
+            var snapshot = new CanvasSnapshot
+            {
+                AllowReadingLockedOutputs = false,
+                Zones = new List<CanvasZoneBounds>
+                {
+                    new CanvasZoneBounds { Name = "[ZONE] Editable Bay", Kind = "workspace", X = 200, Y = 0, Width = 400, Height = 400 },
+                    new CanvasZoneBounds { Name = "[LOCK] Core Grid", Kind = "lock", X = 0, Y = 0, Width = 150, Height = 150 }
+                },
+                Nodes = new List<CanvasNodeSnapshot>
+                {
+                    new CanvasNodeSnapshot
+                    {
+                        Id = "s_locked",
+                        Name = "Number Slider",
+                        X = 50,
+                        Y = 50,
+                        IsLocked = true,
+                        LockReason = "GH locked",
+                        Outputs = new List<ParamRecord> { new ParamRecord { Name = "Number", TypeName = "Number" } }
+                    },
+                    new CanvasNodeSnapshot
+                    {
+                        Id = "add_work",
+                        Name = "Addition",
+                        X = 300,
+                        Y = 100,
+                        IsLocked = false,
+                        Inputs = new List<ParamRecord>
+                        {
+                            new ParamRecord { Name = "A", TypeName = "Number" },
+                            new ParamRecord { Name = "B", TypeName = "Number" }
+                        },
+                        Outputs = new List<ParamRecord> { new ParamRecord { Name = "Result", TypeName = "Number" } }
+                    }
+                }
+            };
+
+            // 1. Mutating locked node fails
+            var setLocked = new GraphPatch
+            {
+                Ops = new List<GraphPatchOp> { new GraphPatchOp { Op = "set_param", NodeId = "s_locked", Settings = new NodeSettings { Value = 9 } } }
+            };
+            Assert.False(GraphPatchValidator.Validate(setLocked, snapshot, shortlist).IsValid);
+
+            // 2. Deleting locked node fails
+            var delLocked = new GraphPatch
+            {
+                Ops = new List<GraphPatchOp> { new GraphPatchOp { Op = "delete_node", NodeId = "s_locked" } }
+            };
+            Assert.False(GraphPatchValidator.Validate(delLocked, snapshot, shortlist).IsValid);
+
+            // 3. Reading locked output fails when AllowReadingLockedOutputs = false, succeeds when true
+            var readLocked = new GraphPatch
+            {
+                Ops = new List<GraphPatchOp> { new GraphPatchOp { Op = "wire", Wire = new WireSpec { FromNode = "s_locked", FromParam = "Number", ToNode = "add_work", ToParam = "A" } } }
+            };
+            Assert.False(GraphPatchValidator.Validate(readLocked, snapshot, shortlist).IsValid);
+
+            snapshot.AllowReadingLockedOutputs = true;
+            Assert.True(GraphPatchValidator.Validate(readLocked, snapshot, shortlist).IsValid);
+
+            // 4. Adding node inside [LOCK] zone or outside [ZONE] bounds fails; inside [ZONE] succeeds
+            var addInLock = new GraphPatch
+            {
+                Ops = new List<GraphPatchOp> { new GraphPatchOp { Op = "add_node", Node = new NodeSpec { Id = "n1", Ref = "add", X = 60, Y = 60 } } }
+            };
+            Assert.False(GraphPatchValidator.Validate(addInLock, snapshot, shortlist).IsValid);
+
+            var addOutsideZone = new GraphPatch
+            {
+                Ops = new List<GraphPatchOp> { new GraphPatchOp { Op = "add_node", Node = new NodeSpec { Id = "n2", Ref = "add", X = 900, Y = 900 } } }
+            };
+            Assert.False(GraphPatchValidator.Validate(addOutsideZone, snapshot, shortlist).IsValid);
+
+            var addInsideZone = new GraphPatch
+            {
+                Ops = new List<GraphPatchOp> { new GraphPatchOp { Op = "add_node", Node = new NodeSpec { Id = "n3", Ref = "add", X = 350, Y = 150 } } }
+            };
+            Assert.True(GraphPatchValidator.Validate(addInsideZone, snapshot, shortlist).IsValid);
+        }
+
+        [Fact]
+        public void ChatSession_ForceCompact_ReducesTokenEstimateAndPreservesLatestTurn()
+        {
+            var session = new ChatSession();
+            for (int i = 1; i <= 3; i++)
+            {
+                session.CompleteTurn(
+                    $"Turn {i}: build parametric steel truss bay {new string('A', 240)}",
+                    $"Created bay {i} with girders and bracing {new string('B', 240)}");
+            }
+
+            var (beforeTokens, afterTokens, foldedCount) = session.ForceCompact(keepRecentTurns: 1);
+
+            Assert.True(foldedCount >= 2);
+            Assert.True(afterTokens < beforeTokens);
+            Assert.Equal(2, session.Messages.Count);
+            Assert.False(string.IsNullOrWhiteSpace(session.Summary));
+        }
+
+        [Fact]
+        public void LocalWorkspaceSafetyStore_TemporaryGrantPermitsOutsidePathWhileBlockingSystemDirs()
+        {
+            string externalRoot = @"C:\BIMCC_GrantTest_" + Guid.NewGuid().ToString("N");
+            string externalFile = Path.Combine(externalRoot, "out.3dm");
+
+            var ex = Assert.Throws<UnauthorizedAccessException>(() =>
+                LocalWorkspaceSafetyStore.ResolveSafeOutputPath(externalFile, "RhinoExports", ".3dm", "test", overwrite: true));
+            Assert.Contains("PERMISSION_REQUIRED|", ex.Message, StringComparison.Ordinal);
+
+            Assert.Throws<InvalidOperationException>(() =>
+                LocalWorkspaceSafetyStore.GrantTemporaryPathAccess(@"C:\Windows\System32\bad.3dm"));
+
+            try
+            {
+                LocalWorkspaceSafetyStore.GrantTemporaryPathAccess(externalFile);
+                string resolved = LocalWorkspaceSafetyStore.ResolveSafeOutputPath(externalFile, "RhinoExports", ".3dm", "test", overwrite: true);
+                Assert.Equal(Path.GetFullPath(externalFile), resolved);
+            }
+            finally
+            {
+                try { if (Directory.Exists(externalRoot)) Directory.Delete(externalRoot, true); } catch { }
+            }
         }
 
         private static void AssertNoEmptyObjectProperties(JsonElement el)

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using GhCopilot.Core.Graph;
 using GhCopilot.Core.Index;
+using GhCopilot.Core.Settings;
 using Grasshopper.GUI.Base;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Special;
@@ -31,6 +32,39 @@ namespace GhCopilot.Gh.Canvas
             if (indexStore is null) throw new ArgumentNullException(nameof(indexStore));
 
             var snapshot = new CanvasSnapshot();
+            try { snapshot.AllowReadingLockedOutputs = AppSettings.Load().AllowReadingLockedOutputs; } catch { snapshot.AllowReadingLockedOutputs = true; }
+
+            var lockedGroupMemberGuids = new HashSet<Guid>();
+            try
+            {
+                foreach (GH_Group grp in doc.Objects.OfType<GH_Group>())
+                {
+                    if (grp is null) continue;
+                    string nick = (grp.NickName ?? string.Empty).Trim();
+                    bool isLockGrp = nick.StartsWith("[LOCK]", StringComparison.OrdinalIgnoreCase) ||
+                                     nick.StartsWith("[LOCKED]", StringComparison.OrdinalIgnoreCase);
+                    bool isZoneGrp = nick.StartsWith("[ZONE]", StringComparison.OrdinalIgnoreCase) ||
+                                     nick.StartsWith("[WORKSPACE]", StringComparison.OrdinalIgnoreCase);
+                    if (!isLockGrp && !isZoneGrp) continue;
+
+                    if (isLockGrp && grp.ObjectIDs != null)
+                    {
+                        foreach (Guid memberId in grp.ObjectIDs) lockedGroupMemberGuids.Add(memberId);
+                    }
+
+                    var b = grp.Attributes?.Bounds ?? System.Drawing.RectangleF.Empty;
+                    snapshot.Zones.Add(new CanvasZoneBounds
+                    {
+                        Name = nick,
+                        Kind = isLockGrp ? "locked" : "workspace",
+                        X = b.X,
+                        Y = b.Y,
+                        Width = b.Width,
+                        Height = b.Height
+                    });
+                }
+            }
+            catch { }
 
             List<IGH_DocumentObject> selected = (selectionFirst ? doc.SelectedObjects() : new List<IGH_DocumentObject>())
                 .Where(o => o != null && !(o is GH_Group))
@@ -136,6 +170,8 @@ namespace GhCopilot.Gh.Canvas
                     X = obj.Attributes?.Pivot.X ?? 0f,
                     Y = obj.Attributes?.Pivot.Y ?? 0f,
                     IsSelected = isSelected,
+                    IsLocked = (obj is IGH_ActiveObject activeCheck && activeCheck.Locked) || lockedGroupMemberGuids.Contains(obj.InstanceGuid),
+                    LockReason = lockedGroupMemberGuids.Contains(obj.InstanceGuid) ? "Inside [LOCK] group" : (obj is IGH_ActiveObject aChk && aChk.Locked ? "Component Locked" : null),
                     Settings = ExtractNodeSettings(obj),
                     Inputs = ExtractParamRecords(obj, isInput: true),
                     Outputs = ExtractParamRecords(obj, isInput: false)

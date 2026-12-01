@@ -34,6 +34,7 @@
     <Compile Include="..\GhCopilot.Rhino\Host\RhinoDiffPreviewConduit.cs" Link="Host\RhinoDiffPreviewConduit.cs" />
     <Compile Include="..\GhCopilot.Rhino\Host\RhinoHostBridge.cs" Link="Host\RhinoHostBridge.cs" />
     <Compile Include="..\GhCopilot.Rhino\Host\RhinoLiveScriptManager.cs" Link="Host\RhinoLiveScriptManager.cs" />
+    <Compile Include="..\GhCopilot.Rhino\Host\RhinoModelCleanupService.cs" Link="Host\RhinoModelCleanupService.cs" />
     <Compile Include="..\GhCopilot.Rhino\Host\RhinoPythonScriptRunner.cs" Link="Host\RhinoPythonScriptRunner.cs" />
     <Compile Include="..\GhCopilot.Rhino\Host\RhinoSpatialInspector.cs" Link="Host\RhinoSpatialInspector.cs" />
   </ItemGroup>

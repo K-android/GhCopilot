@@ -788,6 +788,7 @@ namespace GhCopilot.Rhino.Host
             RhinoExecutionResult? lastExecResult = null;
             string backupFilePath = string.Empty;
             var savedFilePaths = new List<string>();
+            var createdObjectIds = new List<string>();
             string dryRunSummary = string.Empty;
             string? lastLiveScriptJson = null;
 
@@ -1008,6 +1009,11 @@ namespace GhCopilot.Rhino.Host
                             totalModified += pyRes.ModifiedCount;
                             totalDeleted += pyRes.DeletedCount;
                             turnMutatedCount += pyRes.CreatedCount + pyRes.ModifiedCount + pyRes.DeletedCount;
+                            foreach (Guid cid in pyRes.CreatedIds)
+                            {
+                                string s = cid.ToString();
+                                if (createdObjectIds.Count < 30 && !createdObjectIds.Contains(s)) createdObjectIds.Add(s);
+                            }
                             if (pyRes.AddedPreviewGeometry.Count > 0) addedPreviewGeoms.AddRange(pyRes.AddedPreviewGeometry);
                             if (pyRes.RemovedPreviewGeometry.Count > 0) removedPreviewGeoms.AddRange(pyRes.RemovedPreviewGeometry);
                             if (!string.IsNullOrWhiteSpace(description))
@@ -1342,6 +1348,11 @@ namespace GhCopilot.Rhino.Host
                         totalModified += exec.ModifiedCount;
                         totalDeleted += exec.DeletedCount;
                         turnMutatedCount += exec.CreatedCount + exec.ModifiedCount + exec.DeletedCount;
+                        foreach (Guid cid in exec.CreatedIds)
+                        {
+                            string s = cid.ToString();
+                            if (createdObjectIds.Count < 30 && !createdObjectIds.Contains(s)) createdObjectIds.Add(s);
+                        }
                         if (exec.CreatedIds.Count > 0 && addedPreviewGeoms.Count < 40)
                         {
                             List<global::Rhino.Geometry.GeometryBase> createdCopies = await InvokeOnUiAsync(() =>
@@ -1521,7 +1532,8 @@ namespace GhCopilot.Rhino.Host
                 BackupFilePath = backupFilePath,
                 SavedFilePaths = savedFilePaths,
                 DryRunSummary = dryRunSummary,
-                LiveScriptJson = lastLiveScriptJson
+                LiveScriptJson = lastLiveScriptJson,
+                CreatedObjectIds = createdObjectIds
             });
         }
 

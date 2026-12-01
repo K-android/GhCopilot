@@ -100,6 +100,9 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("liveScriptJson")]
         public string? LiveScriptJson { get; set; }
+
+        [JsonPropertyName("createdObjectIds")]
+        public List<string> CreatedObjectIds { get; set; } = new List<string>();
     }
 
     public sealed class HeadlessEndpointInfo

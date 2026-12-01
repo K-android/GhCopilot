@@ -78,6 +78,36 @@ namespace GhCopilot.Core.Graph
 
         [JsonPropertyName("runtimeMessages")]
         public List<CanvasRuntimeMessage> RuntimeMessages { get; set; } = new List<CanvasRuntimeMessage>();
+
+        [JsonPropertyName("isLocked")]
+        public bool IsLocked { get; set; }
+
+        [JsonPropertyName("lockReason")]
+        public string? LockReason { get; set; }
+    }
+
+    public sealed class CanvasZoneBounds
+    {
+        [JsonPropertyName("name")]
+        public string Name { get; set; } = string.Empty;
+
+        [JsonPropertyName("kind")]
+        public string Kind { get; set; } = "workspace"; // "workspace" | "locked"
+
+        [JsonPropertyName("x")]
+        public float X { get; set; }
+
+        [JsonPropertyName("y")]
+        public float Y { get; set; }
+
+        [JsonPropertyName("width")]
+        public float Width { get; set; }
+
+        [JsonPropertyName("height")]
+        public float Height { get; set; }
+
+        public bool ContainsPoint(float px, float py)
+            => Width > 0 && Height > 0 && px >= X && px <= X + Width && py >= Y && py <= Y + Height;
     }
 
     public sealed class CanvasWireSnapshot
@@ -121,6 +151,12 @@ namespace GhCopilot.Core.Graph
 
         [JsonPropertyName("externalOutgoingWires")]
         public List<CanvasExternalWire> ExternalOutgoingWires { get; set; } = new List<CanvasExternalWire>();
+
+        [JsonPropertyName("zones")]
+        public List<CanvasZoneBounds> Zones { get; set; } = new List<CanvasZoneBounds>();
+
+        [JsonPropertyName("allowReadingLockedOutputs")]
+        public bool AllowReadingLockedOutputs { get; set; } = true;
 
         [JsonIgnore]
         public List<Guid> SelectedInstanceGuids => Nodes
@@ -200,12 +236,34 @@ namespace GhCopilot.Core.Graph
                 .ToList();
 
             var sb = new StringBuilder();
+            if (Zones != null && Zones.Count > 0)
+            {
+                sb.AppendLine("CANVAS ZONES & LOCKED BOUNDARIES:");
+                foreach (CanvasZoneBounds z in Zones)
+                {
+                    sb.AppendFormat(
+                        CultureInfo.InvariantCulture,
+                        "  [{0}] '{1}' bounds=(x={2:F0}, y={3:F0}, w={4:F0}, h={5:F0})\n",
+                        z.Kind,
+                        z.Name,
+                        z.X,
+                        z.Y,
+                        z.Width,
+                        z.Height);
+                }
+                sb.AppendLine($"AllowReadingLockedOutputs={AllowReadingLockedOutputs}");
+            }
             sb.AppendLine("NODES:");
             foreach (CanvasNodeSnapshot node in includedNodes)
             {
                 string selectionTag = node.IsSelected ? "selected" : "neighbor-context";
                 string shortRef = string.IsNullOrWhiteSpace(node.ShortId) ? "unindexed" : node.ShortId;
-                sb.AppendFormat(CultureInfo.InvariantCulture, "{0} [{1}] | ref={2} | {3}", node.Id, selectionTag, shortRef, node.Name);
+                sb.AppendFormat(CultureInfo.InvariantCulture, "{0} [{1}{2}] | ref={3} | {4}",
+                    node.Id,
+                    selectionTag,
+                    node.IsLocked ? ", LOCKED" : "",
+                    shortRef,
+                    node.Name);
                 if (!string.IsNullOrWhiteSpace(node.NickName) &&
                     !string.Equals(node.NickName, node.Name, StringComparison.OrdinalIgnoreCase))
                 {

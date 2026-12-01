@@ -33,6 +33,22 @@ namespace GhCopilot.Core.Host
         public List<string> SavedFilePaths { get; set; } = new List<string>();
         public string DryRunSummary { get; set; } = string.Empty;
         public string? LiveScriptJson { get; set; }
+        public List<string> CreatedObjectIds { get; set; } = new List<string>();
+    }
+
+    public sealed class GhOrganizeResult
+    {
+        public bool Ok { get; set; }
+        public int GroupsCreated { get; set; }
+        public int NodesGrouped { get; set; }
+        public string Summary { get; set; } = string.Empty;
+        public List<string> Warnings { get; set; } = new List<string>();
+    }
+
+    public interface IGrasshopperCanvasOrganizerBridge
+    {
+        GhOrganizeResult OrganizeAndGroupCanvas(bool groupByStage = true);
+        GhOrganizeResult CreateCanvasZoneOrLock(string kind, string name);
     }
 
     public sealed class GhBakeResult

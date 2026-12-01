@@ -74,6 +74,9 @@ namespace GhCopilot.Core.Settings
         [JsonPropertyName("maxContextTokens")]
         public int MaxContextTokens { get; set; } = DefaultMaxContextTokens;
 
+        [JsonPropertyName("allowReadingLockedOutputs")]
+        public bool AllowReadingLockedOutputs { get; set; } = true;
+
         public string? GetEffectiveEndpointUrl()
         {
             if (!string.IsNullOrWhiteSpace(CustomEndpointUrl))
