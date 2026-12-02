@@ -795,11 +795,14 @@ namespace GhCopilot.Rhino.Host
             await InvokeOnUiAsync(() =>
             {
                 _diffPreview.Clear();
+                _diffPreview.SetStatusAura(RhinoDoc.ActiveDoc, "generating", "MANTIS GENERATING...");
                 RhinoDoc.ActiveDoc?.Views?.Redraw();
                 return true;
             }).ConfigureAwait(false);
 
             const int MaxTurns = 12;
+            try
+            {
             for (int turn = 1; turn <= MaxTurns; turn++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -1454,6 +1457,17 @@ namespace GhCopilot.Rhino.Host
                     break;
                 }
             }
+            }
+            catch
+            {
+                try
+                {
+                    global::Rhino.RhinoApp.InvokeOnUiThread((Action)(() =>
+                        _diffPreview.SetStatusAura(RhinoDoc.ActiveDoc, "idle")));
+                }
+                catch { }
+                throw;
+            }
 
             int totalMutatedAll = totalCreated + totalModified + totalDeleted;
             bool shouldCaptureFinalImage = captureAfterImage || totalMutatedAll > 0;
@@ -1465,6 +1479,7 @@ namespace GhCopilot.Rhino.Host
                     string diffLabel = $"+{totalCreated} created, ~{totalModified} modified, -{totalDeleted} removed";
                     _diffPreview.Activate(doc, addedPreviewGeoms, removedPreviewGeoms, diffLabel);
                 }
+                _diffPreview.SetStatusAura(doc, "ready", "MANTIS READY", autoClearSeconds: 6);
                 RhinoViewportSnapshot afterSnap = RhinoViewportInspector.InspectActiveDoc(captureImage: shouldCaptureFinalImage);
                 return (afterSnap, _diffPreview.HasActivePreview, _diffPreview.ActiveSummary);
             }).ConfigureAwait(false);

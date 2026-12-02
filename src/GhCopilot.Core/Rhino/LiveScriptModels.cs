@@ -42,6 +42,30 @@ namespace GhCopilot.Core.Rhino
         public string Unit { get; set; } = string.Empty;
     }
 
+    public sealed class LiveScriptModifier
+    {
+        [JsonPropertyName("id")]
+        public string Id { get; set; } = string.Empty;
+
+        [JsonPropertyName("type")]
+        public string Type { get; set; } = "offset"; // "offset" | "twist" | "taper" | "move" | "rotate" | "scale" | "array_linear"
+
+        [JsonPropertyName("label")]
+        public string Label { get; set; } = string.Empty;
+
+        [JsonPropertyName("enabled")]
+        public bool Enabled { get; set; } = true;
+
+        [JsonPropertyName("value")]
+        public double Value { get; set; }
+
+        [JsonPropertyName("secondaryValue")]
+        public double? SecondaryValue { get; set; }
+
+        [JsonPropertyName("axis")]
+        public string Axis { get; set; } = "Z";
+    }
+
     public sealed class LiveScriptDefinition
     {
         [JsonPropertyName("id")]
@@ -61,6 +85,12 @@ namespace GhCopilot.Core.Rhino
 
         [JsonPropertyName("params")]
         public List<LiveScriptParam> Params { get; set; } = new List<LiveScriptParam>();
+
+        [JsonPropertyName("modifiers")]
+        public List<LiveScriptModifier> Modifiers { get; set; } = new List<LiveScriptModifier>();
+
+        [JsonPropertyName("paused")]
+        public bool Paused { get; set; }
 
         [JsonPropertyName("createdAtUtc")]
         public string CreatedAtUtc { get; set; } = string.Empty;
@@ -116,12 +146,54 @@ namespace GhCopilot.Core.Rhino
                 if (def is null) return false;
                 if (string.IsNullOrWhiteSpace(def.Id)) def.Id = MakeSafeId(def.Title);
                 if (def.Params is null) def.Params = new List<LiveScriptParam>();
+                if (def.Modifiers is null) def.Modifiers = new List<LiveScriptModifier>();
                 return true;
             }
             catch
             {
                 return false;
             }
+        }
+
+        public static void ApplyModifierUpdates(
+            LiveScriptDefinition def,
+            List<LiveScriptModifier>? modifiers,
+            bool? paused = null)
+        {
+            if (def is null) return;
+            if (paused.HasValue)
+            {
+                def.Paused = paused.Value;
+            }
+            if (modifiers is null) return;
+
+            var normalized = new List<LiveScriptModifier>();
+            int idx = 1;
+            foreach (LiveScriptModifier m in modifiers)
+            {
+                if (m is null) continue;
+                string kind = (m.Type ?? "offset").Trim().ToLowerInvariant();
+                if (kind != "offset" && kind != "twist" && kind != "taper" &&
+                    kind != "move" && kind != "rotate" && kind != "scale" && kind != "array_linear")
+                {
+                    kind = "offset";
+                }
+                string ax = (m.Axis ?? "Z").Trim().ToUpperInvariant();
+                if (ax != "X" && ax != "Y" && ax != "Z") ax = "Z";
+
+                normalized.Add(new LiveScriptModifier
+                {
+                    Id = string.IsNullOrWhiteSpace(m.Id) ? $"mod_{idx}" : m.Id.Trim(),
+                    Type = kind,
+                    Label = string.IsNullOrWhiteSpace(m.Label) ? kind : m.Label.Trim(),
+                    Enabled = m.Enabled,
+                    Value = m.Value,
+                    SecondaryValue = m.SecondaryValue,
+                    Axis = ax
+                });
+                idx++;
+            }
+            def.Modifiers = normalized;
         }
 
         public static void ApplyParamUpdates(LiveScriptDefinition def, IDictionary<string, JsonElement>? updates)

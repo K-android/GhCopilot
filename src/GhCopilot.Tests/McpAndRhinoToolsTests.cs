@@ -493,6 +493,74 @@ namespace GhCopilot.Tests
             }
         }
 
+        [Fact]
+        public void GraphPatchValidator_AllowsCSharpScriptNodeCodeUpdates_AndBlocksUnsafeCSharp()
+        {
+            var shortlist = new List<ComponentRecord>
+            {
+                new ComponentRecord { ShortId = "cs1", Name = "C# Script", Inputs = new List<ParamRecord> { new ParamRecord { Name = "x", TypeName = "Number" } } }
+            };
+            var snapshot = new CanvasSnapshot
+            {
+                Nodes = new List<CanvasNodeSnapshot>
+                {
+                    new CanvasNodeSnapshot { Id = "c1", Name = "C# Script", X = 120, Y = 120 }
+                }
+            };
+
+            var safePatch = new GraphPatch
+            {
+                Ops = new List<GraphPatchOp>
+                {
+                    new GraphPatchOp { Op = "set_param", NodeId = "c1", Settings = new NodeSettings { Text = "A = x * 2.0;" } }
+                }
+            };
+            Assert.True(GraphPatchValidator.Validate(safePatch, snapshot, shortlist).IsValid);
+
+            var unsafePatch = new GraphPatch
+            {
+                Ops = new List<GraphPatchOp>
+                {
+                    new GraphPatchOp { Op = "set_param", NodeId = "c1", Settings = new NodeSettings { Text = "System.Diagnostics.Process.Start(\"calc\"); File.WriteAllText(\"a\", \"b\");" } }
+                }
+            };
+            Assert.False(GraphPatchValidator.Validate(unsafePatch, snapshot, shortlist).IsValid);
+        }
+
+        [Fact]
+        public void LiveScriptCodec_RoundTripsModifierChainsAndPausedFlag()
+        {
+            var def = new LiveScriptDefinition
+            {
+                Id = "tower_fin",
+                Title = "Twisted Tower Fin",
+                Code = "pass",
+                Paused = false,
+                Modifiers = new List<LiveScriptModifier>
+                {
+                    new LiveScriptModifier { Id = "m1", Type = "twist", Value = 45.0, Axis = "Z", Enabled = true },
+                    new LiveScriptModifier { Id = "m2", Type = "array_linear", Value = 3000.0, SecondaryValue = 6, Axis = "X", Enabled = true }
+                }
+            };
+
+            string json = LiveScriptCodec.Serialize(def);
+            Assert.True(LiveScriptCodec.TryDeserialize(json, out LiveScriptDefinition? restored));
+            Assert.NotNull(restored);
+            Assert.Equal(2, restored!.Modifiers.Count);
+            Assert.False(restored.Paused);
+
+            LiveScriptCodec.ApplyModifierUpdates(restored, new List<LiveScriptModifier>
+            {
+                new LiveScriptModifier { Type = "OFFSET", Value = 250.0, Axis = "invalid_axis", Enabled = false }
+            }, paused: true);
+
+            Assert.True(restored.Paused);
+            Assert.Single(restored.Modifiers);
+            Assert.Equal("offset", restored.Modifiers[0].Type);
+            Assert.Equal("Z", restored.Modifiers[0].Axis);
+            Assert.False(restored.Modifiers[0].Enabled);
+        }
+
         private static void AssertNoEmptyObjectProperties(JsonElement el)
         {
             if (el.ValueKind == JsonValueKind.Object)

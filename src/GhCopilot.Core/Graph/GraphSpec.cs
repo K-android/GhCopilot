@@ -107,10 +107,13 @@ namespace GhCopilot.Core.Graph
     }
 
     /// <summary>
-    /// Optional Python 3 script component specification used in Phase 6+.
+    /// Optional Python 3 or C# script component specification used in Phase 6+.
     /// </summary>
     public sealed class ScriptSpec
     {
+        [JsonPropertyName("language")]
+        public string Language { get; set; } = "python";
+
         [JsonPropertyName("code")]
         public string Code { get; set; } = string.Empty;
 

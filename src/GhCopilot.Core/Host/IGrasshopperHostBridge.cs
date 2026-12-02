@@ -45,6 +45,87 @@ namespace GhCopilot.Core.Host
         public List<string> Warnings { get; set; } = new List<string>();
     }
 
+    public sealed class GhSolveIssue
+    {
+        public string NodeId { get; set; } = string.Empty;
+        public string InstanceGuid { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public string Level { get; set; } = "Warning";
+        public string Message { get; set; } = string.Empty;
+    }
+
+    public sealed class GhMissingPluginInfo
+    {
+        public string Name { get; set; } = string.Empty;
+        public string ComponentGuid { get; set; } = string.Empty;
+        public string PluginHint { get; set; } = string.Empty;
+        public string InstanceGuid { get; set; } = string.Empty;
+    }
+
+    public sealed class GhSolveDiagnosticsReport
+    {
+        public bool Ok { get; set; }
+        public int TotalComponents { get; set; }
+        public int ErrorCount { get; set; }
+        public int WarningCount { get; set; }
+        public int MissingPluginCount { get; set; }
+        public string Summary { get; set; } = string.Empty;
+        public List<GhSolveIssue> Issues { get; set; } = new List<GhSolveIssue>();
+        public List<GhMissingPluginInfo> MissingPlugins { get; set; } = new List<GhMissingPluginInfo>();
+    }
+
+    public sealed class GhGroupSummaryCard
+    {
+        public string InstanceGuid { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public string Kind { get; set; } = "group";
+        public int MemberCount { get; set; }
+        public int ErrorCount { get; set; }
+        public int WarningCount { get; set; }
+        public float CenterX { get; set; }
+        public float CenterY { get; set; }
+        public string Summary { get; set; } = string.Empty;
+    }
+
+    public sealed class GhDoorLink
+    {
+        public string Name { get; set; } = string.Empty;
+        public string FromGuid { get; set; } = string.Empty;
+        public string FromLabel { get; set; } = string.Empty;
+        public string ToGuid { get; set; } = string.Empty;
+        public string ToLabel { get; set; } = string.Empty;
+        public bool IsWireless { get; set; }
+    }
+
+    public sealed class GhCanvasSearchMatch
+    {
+        public string InstanceGuid { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public string NickName { get; set; } = string.Empty;
+        public string Category { get; set; } = string.Empty;
+        public bool HasError { get; set; }
+        public bool HasWarning { get; set; }
+        public float X { get; set; }
+        public float Y { get; set; }
+    }
+
+    public sealed class GhCanvasMapResult
+    {
+        public bool Ok { get; set; }
+        public string Summary { get; set; } = string.Empty;
+        public int TotalObjects { get; set; }
+        public List<GhGroupSummaryCard> Groups { get; set; } = new List<GhGroupSummaryCard>();
+        public List<GhDoorLink> Doors { get; set; } = new List<GhDoorLink>();
+        public List<GhCanvasSearchMatch> Matches { get; set; } = new List<GhCanvasSearchMatch>();
+    }
+
+    public interface IGrasshopperNavigatorBridge
+    {
+        GhSolveDiagnosticsReport DiagnoseCanvasSolve();
+        GhCanvasMapResult InspectCanvasNavigation(string? searchQuery = null);
+        bool FocusCanvasObject(string instanceGuid, out string status, bool selectObject = true, float? zoom = null);
+    }
+
     public interface IGrasshopperCanvasOrganizerBridge
     {
         GhOrganizeResult OrganizeAndGroupCanvas(bool groupByStage = true);

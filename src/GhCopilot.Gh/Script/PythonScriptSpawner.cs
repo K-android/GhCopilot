@@ -24,6 +24,7 @@ namespace GhCopilot.Gh.Script
     {
         private static readonly string[] CodeMemberNames =
         {
+            "ScriptCode",
             "Code",
             "ScriptSource",
             "Source",
@@ -49,10 +50,14 @@ namespace GhCopilot.Gh.Script
 
             warnings = new List<string>();
 
-            IGH_ObjectProxy? proxy = FindPythonScriptProxy();
+            string lang = (script.Language ?? "python").Trim().ToLowerInvariant();
+            bool wantCSharp = lang == "csharp" || lang == "cs" || lang == "c#";
+            IGH_ObjectProxy? proxy = wantCSharp ? FindCSharpScriptProxy() : FindPythonScriptProxy();
             if (proxy is null)
             {
-                throw new InvalidOperationException("No Python 3 Script (or GhPython) component proxy was found in Grasshopper's ComponentServer.");
+                throw new InvalidOperationException(wantCSharp
+                    ? "No C# Script component proxy was found in Grasshopper's ComponentServer."
+                    : "No Python 3 Script (or GhPython) component proxy was found in Grasshopper's ComponentServer.");
             }
 
             IGH_DocumentObject instance = CreateAndCloneInstance(proxy, warnings);
@@ -160,6 +165,30 @@ namespace GhCopilot.Gh.Script
                 (string.Equals(p.Desc.Name, "Python Script", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(p.Desc.Name, "GhPython Script", StringComparison.OrdinalIgnoreCase) ||
                  (p.Desc.Name.IndexOf("Python", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                  string.Equals(p.Desc.SubCategory, "Script", StringComparison.OrdinalIgnoreCase))));
+        }
+
+        private static IGH_ObjectProxy? FindCSharpScriptProxy()
+        {
+            IList<IGH_ObjectProxy>? proxies = Instances.ComponentServer?.ObjectProxies;
+            if (proxies is null) return null;
+
+            IGH_ObjectProxy? rhinoCodeCs = proxies.FirstOrDefault(p =>
+                !p.Obsolete &&
+                p.Desc != null &&
+                p.Type?.FullName != null &&
+                p.Type.FullName.IndexOf("RhinoCode", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                (string.Equals(p.Desc.Name, "C# Script", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(p.Desc.Name, "C#", StringComparison.OrdinalIgnoreCase) ||
+                 p.Desc.Name.IndexOf("C#", StringComparison.OrdinalIgnoreCase) >= 0));
+            if (rhinoCodeCs != null) return rhinoCodeCs;
+
+            return proxies.FirstOrDefault(p =>
+                !p.Obsolete &&
+                p.Desc != null &&
+                (string.Equals(p.Desc.Name, "C# Script", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(p.Desc.Name, "C#", StringComparison.OrdinalIgnoreCase) ||
+                 (p.Desc.Name.IndexOf("C#", StringComparison.OrdinalIgnoreCase) >= 0 &&
                   string.Equals(p.Desc.SubCategory, "Script", StringComparison.OrdinalIgnoreCase))));
         }
 
@@ -300,8 +329,27 @@ namespace GhCopilot.Gh.Script
             string name = obj.Name ?? string.Empty;
             string fullType = obj.GetType().FullName ?? string.Empty;
             return name.IndexOf("Python", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   fullType.IndexOf("RhinoCode", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    fullType.IndexOf("Python", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool IsCSharpScriptObject(IGH_DocumentObject? obj)
+        {
+            if (obj is null) return false;
+            string name = obj.Name ?? string.Empty;
+            string fullType = obj.GetType().FullName ?? string.Empty;
+            return name.IndexOf("C#", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("CSharp", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   fullType.IndexOf("CSharp", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   fullType.IndexOf("CSNET", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool IsScriptObject(IGH_DocumentObject? obj)
+        {
+            if (obj is null) return false;
+            string fullType = obj.GetType().FullName ?? string.Empty;
+            return IsPythonScriptObject(obj) ||
+                   IsCSharpScriptObject(obj) ||
+                   fullType.IndexOf("RhinoCode", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         public static string? TryExtractCode(IGH_DocumentObject? obj)
@@ -311,7 +359,7 @@ namespace GhCopilot.Gh.Script
             string? direct = TryGetCodeViaReflection(obj);
             if (!string.IsNullOrWhiteSpace(direct)) return direct;
 
-            foreach (string nestedPropName in new[] { "Script", "Document", "CodeObject" })
+            foreach (string nestedPropName in new[] { "ScriptSource", "Script", "Document", "CodeObject" })
             {
                 PropertyInfo? nestedProp = obj.GetType().GetProperty(nestedPropName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 object? nested = nestedProp?.GetValue(obj);
@@ -373,8 +421,8 @@ namespace GhCopilot.Gh.Script
                 return true;
             }
 
-            // Try nested script/document object property if RhinoCode stores script inside a wrapper object.
-            foreach (string nestedPropName in new[] { "Script", "Document", "CodeObject" })
+            // Try nested script/document object property if RhinoCode or CSNET stores script inside a wrapper object.
+            foreach (string nestedPropName in new[] { "ScriptSource", "Script", "Document", "CodeObject" })
             {
                 PropertyInfo? nestedProp = instance.GetType().GetProperty(nestedPropName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 object? nested = nestedProp?.GetValue(instance);

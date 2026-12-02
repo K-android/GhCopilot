@@ -26,7 +26,7 @@ namespace GhCopilot.Gh.Host
     /// Exposes live Grasshopper host state, preview actions, index management, recipes,
     /// multi-provider BYOK generation, and canvas awareness.
     /// </summary>
-    public sealed partial class GrasshopperHostBridge : IGrasshopperHostBridge, IGrasshopperFileBridge, IGrasshopperBakeBridge, IGrasshopperCanvasOrganizerBridge, IChatHostBridge, IHeadlessChatBridge
+    public sealed partial class GrasshopperHostBridge : IGrasshopperHostBridge, IGrasshopperFileBridge, IGrasshopperBakeBridge, IGrasshopperCanvasOrganizerBridge, IGrasshopperNavigatorBridge, IChatHostBridge, IHeadlessChatBridge
     {
         private readonly object _previewLock = new object();
         private readonly object _indexLock = new object();
@@ -893,6 +893,436 @@ namespace GhCopilot.Gh.Host
                 result.Warnings.Add(uiErr);
             }
             return result;
+        }
+
+        public GhSolveDiagnosticsReport DiagnoseCanvasSolve()
+        {
+            var report = new GhSolveDiagnosticsReport();
+            string uiErr = string.Empty;
+
+            UiThread.MutateActiveDocument(
+                doc =>
+                {
+                    var loadedProxyGuids = new HashSet<Guid>();
+                    var proxyLibs = new Dictionary<Guid, string>();
+                    var libNames = new Dictionary<Guid, string>();
+                    try
+                    {
+                        GH_ComponentServer? server = Instances.ComponentServer;
+                        if (server?.Libraries != null)
+                        {
+                            foreach (GH_AssemblyInfo lib in server.Libraries)
+                            {
+                                if (lib != null && lib.Id != Guid.Empty && !string.IsNullOrWhiteSpace(lib.Name))
+                                {
+                                    libNames[lib.Id] = lib.Name;
+                                }
+                            }
+                        }
+                        if (server?.ObjectProxies != null)
+                        {
+                            foreach (IGH_ObjectProxy p in server.ObjectProxies)
+                            {
+                                if (p != null && p.Guid != Guid.Empty)
+                                {
+                                    loadedProxyGuids.Add(p.Guid);
+                                    if (p.LibraryGuid != Guid.Empty && libNames.TryGetValue(p.LibraryGuid, out string? ln))
+                                    {
+                                        proxyLibs[p.Guid] = ln;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+
+                    int idx = 0;
+                    foreach (IGH_DocumentObject obj in doc.Objects)
+                    {
+                        if (obj is null || obj is GH_Group) continue;
+                        idx++;
+                        string nodeId = "obj_" + idx;
+                        string instGuid = obj.InstanceGuid.ToString("D");
+                        string dispName = !string.IsNullOrWhiteSpace(obj.NickName) && !string.Equals(obj.NickName, obj.Name, StringComparison.OrdinalIgnoreCase)
+                            ? $"{obj.Name} ({obj.NickName})"
+                            : (obj.Name ?? obj.GetType().Name);
+
+                        string typeName = obj.GetType().Name ?? string.Empty;
+                        bool looksPlaceholder = typeName.IndexOf("Placeholder", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                typeName.IndexOf("Unknown", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool isSpecialBuiltIn = obj is GH_Scribble || obj is GH_Markup || obj is GH_Panel || obj is GH_NumberSlider ||
+                                                typeName.IndexOf("Sketch", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        if (looksPlaceholder || (!isSpecialBuiltIn && obj.ComponentGuid != Guid.Empty && loadedProxyGuids.Count > 0 && !loadedProxyGuids.Contains(obj.ComponentGuid)))
+                        {
+                            string hint = proxyLibs.TryGetValue(obj.ComponentGuid, out string? libHint)
+                                ? libHint
+                                : "Missing third-party Grasshopper plugin (.gha)";
+                            report.MissingPlugins.Add(new GhMissingPluginInfo
+                            {
+                                Name = dispName,
+                                ComponentGuid = obj.ComponentGuid.ToString("D"),
+                                PluginHint = hint,
+                                InstanceGuid = instGuid
+                            });
+                        }
+
+                        if (obj is IGH_ActiveObject active)
+                        {
+                            IList<string>? errs = active.RuntimeMessages(GH_RuntimeMessageLevel.Error);
+                            if (errs != null)
+                            {
+                                foreach (string msg in errs)
+                                {
+                                    if (string.IsNullOrWhiteSpace(msg)) continue;
+                                    report.ErrorCount++;
+                                    if (report.Issues.Count < 100)
+                                    {
+                                        report.Issues.Add(new GhSolveIssue
+                                        {
+                                            NodeId = nodeId,
+                                            InstanceGuid = instGuid,
+                                            Name = dispName,
+                                            Level = "Error",
+                                            Message = msg
+                                        });
+                                    }
+                                }
+                            }
+
+                            IList<string>? warns = active.RuntimeMessages(GH_RuntimeMessageLevel.Warning);
+                            if (warns != null)
+                            {
+                                foreach (string msg in warns)
+                                {
+                                    if (string.IsNullOrWhiteSpace(msg)) continue;
+                                    report.WarningCount++;
+                                    if (report.Issues.Count < 100)
+                                    {
+                                        report.Issues.Add(new GhSolveIssue
+                                        {
+                                            NodeId = nodeId,
+                                            InstanceGuid = instGuid,
+                                            Name = dispName,
+                                            Level = "Warning",
+                                            Message = msg
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    report.TotalComponents = idx;
+                    report.MissingPluginCount = report.MissingPlugins.Count;
+                    report.Ok = true;
+                    report.Summary =
+                        $"Solve Diagnosis ({report.TotalComponents} components): {report.ErrorCount} error(s), {report.WarningCount} warning(s), {report.MissingPluginCount} missing plugin(s).";
+                },
+                err => uiErr = err);
+
+            if (!string.IsNullOrWhiteSpace(uiErr))
+            {
+                report.Ok = false;
+                report.Summary = uiErr;
+            }
+            return report;
+        }
+
+        public GhCanvasMapResult InspectCanvasNavigation(string? searchQuery = null)
+        {
+            var result = new GhCanvasMapResult();
+            string uiErr = string.Empty;
+            string q = (searchQuery ?? string.Empty).Trim();
+
+            UiThread.MutateActiveDocument(
+                doc =>
+                {
+                    var objByGuid = new Dictionary<Guid, IGH_DocumentObject>();
+                    foreach (IGH_DocumentObject o in doc.Objects)
+                    {
+                        if (o != null) objByGuid[o.InstanceGuid] = o;
+                    }
+
+                    int nonGroupCount = 0;
+                    foreach (IGH_DocumentObject o in doc.Objects)
+                    {
+                        if (o != null && !(o is GH_Group)) nonGroupCount++;
+                    }
+                    result.TotalObjects = nonGroupCount;
+
+                    // 1. Group Summary Cards
+                    foreach (GH_Group grp in doc.Objects.OfType<GH_Group>())
+                    {
+                        if (grp is null) continue;
+                        string nick = string.IsNullOrWhiteSpace(grp.NickName) ? "(Unnamed Group)" : grp.NickName.Trim();
+                        string kind = "group";
+                        if (nick.StartsWith("[LOCK]", StringComparison.OrdinalIgnoreCase) || nick.StartsWith("[LOCKED]", StringComparison.OrdinalIgnoreCase))
+                            kind = "lock";
+                        else if (nick.StartsWith("[ZONE]", StringComparison.OrdinalIgnoreCase) || nick.StartsWith("[WORKSPACE]", StringComparison.OrdinalIgnoreCase))
+                            kind = "workspace";
+
+                        int memberCount = 0;
+                        int errCount = 0;
+                        int warnCount = 0;
+                        var sampleNames = new List<string>();
+                        if (grp.ObjectIDs != null)
+                        {
+                            foreach (Guid mid in grp.ObjectIDs)
+                            {
+                                if (!objByGuid.TryGetValue(mid, out IGH_DocumentObject? member) || member is null) continue;
+                                memberCount++;
+                                if (sampleNames.Count < 4)
+                                {
+                                    sampleNames.Add(string.IsNullOrWhiteSpace(member.NickName) ? member.Name : member.NickName);
+                                }
+                                if (member is IGH_ActiveObject active)
+                                {
+                                    errCount += active.RuntimeMessages(GH_RuntimeMessageLevel.Error)?.Count ?? 0;
+                                    warnCount += active.RuntimeMessages(GH_RuntimeMessageLevel.Warning)?.Count ?? 0;
+                                }
+                            }
+                        }
+
+                        var b = grp.Attributes?.Bounds ?? System.Drawing.RectangleF.Empty;
+                        result.Groups.Add(new GhGroupSummaryCard
+                        {
+                            InstanceGuid = grp.InstanceGuid.ToString("D"),
+                            Name = nick,
+                            Kind = kind,
+                            MemberCount = memberCount,
+                            ErrorCount = errCount,
+                            WarningCount = warnCount,
+                            CenterX = b.X + (b.Width * 0.5f),
+                            CenterY = b.Y + (b.Height * 0.5f),
+                            Summary = sampleNames.Count > 0 ? string.Join(", ", sampleNames) : "Empty group"
+                        });
+                    }
+
+                    // 2. Named "Doors" & Hidden Wireless Wires
+                    var seenDoors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var namedStandaloneInputs = new Dictionary<string, List<IGH_Param>>(StringComparer.OrdinalIgnoreCase);
+                    var namedStandaloneOutputs = new Dictionary<string, List<IGH_Param>>(StringComparer.OrdinalIgnoreCase);
+                    var genericParamNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "Geometry", "Brep", "Curve", "Point", "Vector", "Plane", "Number", "Integer", "Text", "Boolean", "Mesh", "Surface", "Data", "Relay", "Panel", "Number Slider"
+                    };
+
+                    void ScanParamForDoors(IGH_DocumentObject owner, IGH_Param prm)
+                    {
+                        if (prm is null) return;
+                        string ownerLabel = string.IsNullOrWhiteSpace(owner.NickName) || string.Equals(owner.NickName, owner.Name, StringComparison.OrdinalIgnoreCase)
+                            ? (owner.Name ?? "Node")
+                            : $"{owner.Name} ({owner.NickName})";
+
+                        if (prm.WireDisplay == GH_ParamWireDisplay.hidden && prm.Sources != null)
+                        {
+                            foreach (IGH_Param src in prm.Sources)
+                            {
+                                if (src is null) continue;
+                                IGH_DocumentObject srcOwner = src.Attributes?.GetTopLevel?.DocObject ?? src;
+                                string srcLabel = string.IsNullOrWhiteSpace(srcOwner.NickName) ? (srcOwner.Name ?? "Source") : srcOwner.NickName;
+                                string dKey = $"W|{srcOwner.InstanceGuid:N}|{owner.InstanceGuid:N}|{prm.NickName}";
+                                if (seenDoors.Add(dKey) && result.Doors.Count < 40)
+                                {
+                                    result.Doors.Add(new GhDoorLink
+                                    {
+                                        Name = string.IsNullOrWhiteSpace(prm.NickName) ? $"{srcLabel} -> {ownerLabel}" : prm.NickName,
+                                        FromGuid = srcOwner.InstanceGuid.ToString("D"),
+                                        FromLabel = srcLabel,
+                                        ToGuid = owner.InstanceGuid.ToString("D"),
+                                        ToLabel = ownerLabel,
+                                        IsWireless = true
+                                    });
+                                }
+                            }
+                        }
+
+                        string nick = (prm.NickName ?? string.Empty).Trim();
+                        bool explicitDoor = nick.StartsWith("[DOOR]", StringComparison.OrdinalIgnoreCase) ||
+                                            nick.StartsWith("DOOR:", StringComparison.OrdinalIgnoreCase) ||
+                                            nick.StartsWith("->", StringComparison.OrdinalIgnoreCase);
+                        if (owner is IGH_Param && !string.IsNullOrWhiteSpace(nick) && (explicitDoor || (nick.Length >= 3 && !genericParamNames.Contains(nick))))
+                        {
+                            if (prm.Sources != null && prm.Sources.Count > 0 && (prm.Recipients == null || prm.Recipients.Count == 0))
+                            {
+                                if (!namedStandaloneInputs.TryGetValue(nick, out var listIn))
+                                    namedStandaloneInputs[nick] = listIn = new List<IGH_Param>();
+                                listIn.Add(prm);
+                            }
+                            else if (prm.Recipients != null && prm.Recipients.Count > 0 && (prm.Sources == null || prm.Sources.Count == 0))
+                            {
+                                if (!namedStandaloneOutputs.TryGetValue(nick, out var listOut))
+                                    namedStandaloneOutputs[nick] = listOut = new List<IGH_Param>();
+                                listOut.Add(prm);
+                            }
+                        }
+                    }
+
+                    foreach (IGH_DocumentObject obj in doc.Objects)
+                    {
+                        if (obj is IGH_Param sp)
+                        {
+                            ScanParamForDoors(obj, sp);
+                        }
+                        else if (obj is IGH_Component comp)
+                        {
+                            foreach (IGH_Param ip in comp.Params.Input) ScanParamForDoors(obj, ip);
+                        }
+                    }
+
+                    foreach (var kv in namedStandaloneInputs)
+                    {
+                        if (!namedStandaloneOutputs.TryGetValue(kv.Key, out var outs)) continue;
+                        foreach (IGH_Param sender in kv.Value)
+                        {
+                            foreach (IGH_Param receiver in outs)
+                            {
+                                string dKey = $"P|{sender.InstanceGuid:N}|{receiver.InstanceGuid:N}";
+                                if (seenDoors.Add(dKey) && result.Doors.Count < 50)
+                                {
+                                    result.Doors.Add(new GhDoorLink
+                                    {
+                                        Name = kv.Key,
+                                        FromGuid = sender.InstanceGuid.ToString("D"),
+                                        FromLabel = kv.Key + " (Out)",
+                                        ToGuid = receiver.InstanceGuid.ToString("D"),
+                                        ToLabel = kv.Key + " (In)",
+                                        IsWireless = false
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Canvas Search Matches
+                    var matches = new List<(int Priority, GhCanvasSearchMatch Match)>();
+                    foreach (IGH_DocumentObject obj in doc.Objects)
+                    {
+                        if (obj is null || obj is GH_Group) continue;
+                        string name = obj.Name ?? string.Empty;
+                        string nick = obj.NickName ?? string.Empty;
+                        string cat = obj.Category ?? string.Empty;
+                        string sub = obj.SubCategory ?? string.Empty;
+                        string panelTxt = obj is GH_Panel pan ? (pan.UserText ?? string.Empty) : string.Empty;
+
+                        bool hasErr = false;
+                        bool hasWarn = false;
+                        var msgList = new List<string>();
+                        if (obj is IGH_ActiveObject active)
+                        {
+                            var errs = active.RuntimeMessages(GH_RuntimeMessageLevel.Error);
+                            var warns = active.RuntimeMessages(GH_RuntimeMessageLevel.Warning);
+                            hasErr = errs != null && errs.Count > 0;
+                            hasWarn = warns != null && warns.Count > 0;
+                            if (errs != null) msgList.AddRange(errs);
+                            if (warns != null) msgList.AddRange(warns);
+                        }
+
+                        if (!string.IsNullOrEmpty(q))
+                        {
+                            bool hit = name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                       nick.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                       cat.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                       sub.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                       panelTxt.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                       msgList.Any(m => m != null && m.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
+                            if (!hit) continue;
+                        }
+                        else if (!hasErr && !hasWarn && !GhCopilot.Gh.Script.PythonScriptSpawner.IsScriptObject(obj))
+                        {
+                            continue;
+                        }
+
+                        int priority = hasErr ? 3 : (hasWarn ? 2 : (GhCopilot.Gh.Script.PythonScriptSpawner.IsScriptObject(obj) ? 1 : 0));
+                        matches.Add((priority, new GhCanvasSearchMatch
+                        {
+                            InstanceGuid = obj.InstanceGuid.ToString("D"),
+                            Name = name,
+                            NickName = nick,
+                            Category = cat,
+                            HasError = hasErr,
+                            HasWarning = hasWarn,
+                            X = obj.Attributes?.Pivot.X ?? 0f,
+                            Y = obj.Attributes?.Pivot.Y ?? 0f
+                        }));
+                    }
+
+                    result.Matches = matches
+                        .OrderByDescending(m => m.Priority)
+                        .ThenBy(m => m.Match.Name, StringComparer.OrdinalIgnoreCase)
+                        .Take(40)
+                        .Select(m => m.Match)
+                        .ToList();
+
+                    result.Ok = true;
+                    result.Summary = $"Canvas: {result.TotalObjects} objects, {result.Groups.Count} groups, {result.Doors.Count} doors/wireless links, {result.Matches.Count} match(es).";
+                },
+                err => uiErr = err);
+
+            if (!string.IsNullOrWhiteSpace(uiErr))
+            {
+                result.Ok = false;
+                result.Summary = uiErr;
+            }
+            return result;
+        }
+
+        public bool FocusCanvasObject(string instanceGuid, out string status, bool selectObject = true, float? zoom = null)
+        {
+            if (!Guid.TryParse((instanceGuid ?? string.Empty).Trim(), out Guid targetGuid) || targetGuid == Guid.Empty)
+            {
+                status = "Invalid component InstanceGuid.";
+                return false;
+            }
+
+            bool ok = false;
+            string localStatus = string.Empty;
+
+            UiThread.MutateActiveDocument(
+                doc =>
+                {
+                    IGH_DocumentObject? obj = doc.FindObject(targetGuid, false);
+                    if (obj is null)
+                    {
+                        obj = doc.Objects.FirstOrDefault(o => o != null && o.InstanceGuid == targetGuid);
+                    }
+                    if (obj is null)
+                    {
+                        localStatus = $"Canvas object '{targetGuid}' was not found in the active Grasshopper document.";
+                        return;
+                    }
+
+                    if (selectObject)
+                    {
+                        doc.DeselectAll();
+                        if (obj.Attributes != null) obj.Attributes.Selected = true;
+                    }
+
+                    var canvas = Instances.ActiveCanvas;
+                    if (canvas?.Viewport != null && obj.Attributes != null)
+                    {
+                        var bounds = obj.Attributes.Bounds;
+                        var center = bounds.IsEmpty
+                            ? obj.Attributes.Pivot
+                            : new System.Drawing.PointF(bounds.X + bounds.Width * 0.5f, bounds.Y + bounds.Height * 0.5f);
+                        if (zoom.HasValue && zoom.Value > 0f)
+                        {
+                            float z = Math.Max(0.25f, Math.Min(2.5f, zoom.Value));
+                            canvas.Viewport.Zoom = z;
+                        }
+                        canvas.Viewport.MidPoint = center;
+                        canvas.Refresh();
+                    }
+
+                    ok = true;
+                    string label = string.IsNullOrWhiteSpace(obj.NickName) ? (obj.Name ?? targetGuid.ToString("D")) : obj.NickName;
+                    localStatus = $"Focused '{label}' on Grasshopper canvas.";
+                },
+                err => localStatus = err);
+
+            status = localStatus;
+            return ok;
         }
     }
 }

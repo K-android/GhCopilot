@@ -239,9 +239,20 @@ namespace GhCopilot.Rhino.Host
                                 updates[prop.Name] = prop.Value.Clone();
                             }
                         }
+                        System.Collections.Generic.List<LiveScriptModifier>? modUpdates = null;
+                        if (root.TryGetProperty("modifiers", out JsonElement modEl) && modEl.ValueKind == JsonValueKind.Array)
+                        {
+                            modUpdates = JsonSerializer.Deserialize<System.Collections.Generic.List<LiveScriptModifier>>(modEl.GetRawText(), JsonOptions);
+                        }
+                        bool? pausedVal = null;
+                        if (root.TryGetProperty("paused", out JsonElement pausedEl))
+                        {
+                            if (pausedEl.ValueKind == JsonValueKind.True) pausedVal = true;
+                            else if (pausedEl.ValueKind == JsonValueKind.False) pausedVal = false;
+                        }
                         RhinoApp.InvokeOnUiThread((Action)(() =>
                         {
-                            runRes = RhinoLiveScriptManager.UpdateAndRun(RhinoDoc.ActiveDoc, id, updates);
+                            runRes = RhinoLiveScriptManager.UpdateAndRun(RhinoDoc.ActiveDoc, id, updates, modUpdates, pausedVal);
                         }));
                     }
                 }
@@ -485,6 +496,162 @@ namespace GhCopilot.Rhino.Host
                 if (orgRes.Warnings.Count > 0) outResp.Warnings.AddRange(orgRes.Warnings);
                 if (!orgRes.Ok && !string.IsNullOrWhiteSpace(orgRes.Summary)) outResp.Errors.Add(orgRes.Summary);
                 return outResp;
+            }
+
+            if (requestedModeNorm == "gh_diagnose")
+            {
+                IGrasshopperHostBridge? ghBridge = CopilotHostRegistry.GrasshopperBridge;
+                if (ghBridge is null)
+                {
+                    ghBridge = await EnsureGrasshopperLoadedAsync(cancellationToken).ConfigureAwait(false);
+                }
+                if (!(ghBridge is IGrasshopperNavigatorBridge navBridge))
+                {
+                    var noNav = new HeadlessPromptResponse
+                    {
+                        Status = "error",
+                        Summary = "Grasshopper solve diagnostics bridge is unavailable. Open Grasshopper first.",
+                        Host = host
+                    };
+                    noNav.Errors.Add(noNav.Summary);
+                    return noNav;
+                }
+
+                GhSolveDiagnosticsReport diag = navBridge.DiagnoseCanvasSolve();
+                string diagJson = JsonSerializer.Serialize(diag);
+                var diagResp = new HeadlessPromptResponse
+                {
+                    Status = diag.Ok ? "ok" : "error",
+                    Summary = diag.Summary,
+                    Explanation = diagJson,
+                    Host = host
+                };
+                if (!diag.Ok && !string.IsNullOrWhiteSpace(diag.Summary)) diagResp.Errors.Add(diag.Summary);
+                return diagResp;
+            }
+
+            if (requestedModeNorm == "gh_navigate")
+            {
+                IGrasshopperHostBridge? ghBridge = CopilotHostRegistry.GrasshopperBridge;
+                if (ghBridge is null)
+                {
+                    ghBridge = await EnsureGrasshopperLoadedAsync(cancellationToken).ConfigureAwait(false);
+                }
+                if (!(ghBridge is IGrasshopperNavigatorBridge navBridge))
+                {
+                    var noNav = new HeadlessPromptResponse
+                    {
+                        Status = "error",
+                        Summary = "Grasshopper navigator bridge is unavailable. Open Grasshopper first.",
+                        Host = host
+                    };
+                    noNav.Errors.Add(noNav.Summary);
+                    return noNav;
+                }
+
+                string query = string.Empty;
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(request.Prompt))
+                    {
+                        using JsonDocument pDoc = JsonDocument.Parse(request.Prompt);
+                        if (pDoc.RootElement.TryGetProperty("query", out JsonElement qEl) && qEl.ValueKind == JsonValueKind.String)
+                            query = qEl.GetString() ?? string.Empty;
+                    }
+                }
+                catch { query = request.Prompt ?? string.Empty; }
+
+                GhCanvasMapResult mapRes = navBridge.InspectCanvasNavigation(query);
+                string mapJson = JsonSerializer.Serialize(mapRes);
+                var mapResp = new HeadlessPromptResponse
+                {
+                    Status = mapRes.Ok ? "ok" : "error",
+                    Summary = mapRes.Summary,
+                    Explanation = mapJson,
+                    Host = host
+                };
+                if (!mapRes.Ok && !string.IsNullOrWhiteSpace(mapRes.Summary)) mapResp.Errors.Add(mapRes.Summary);
+                return mapResp;
+            }
+
+            if (requestedModeNorm == "gh_focus")
+            {
+                IGrasshopperHostBridge? ghBridge = CopilotHostRegistry.GrasshopperBridge;
+                if (ghBridge is null)
+                {
+                    ghBridge = await EnsureGrasshopperLoadedAsync(cancellationToken).ConfigureAwait(false);
+                }
+                if (!(ghBridge is IGrasshopperNavigatorBridge navBridge))
+                {
+                    var noNav = new HeadlessPromptResponse
+                    {
+                        Status = "error",
+                        Summary = "Grasshopper focus bridge is unavailable. Open Grasshopper first.",
+                        Host = host
+                    };
+                    noNav.Errors.Add(noNav.Summary);
+                    return noNav;
+                }
+
+                string targetGuid = string.Empty;
+                bool selectObj = true;
+                float? zoomVal = null;
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(request.Prompt))
+                    {
+                        using JsonDocument pDoc = JsonDocument.Parse(request.Prompt);
+                        JsonElement root = pDoc.RootElement;
+                        if (root.TryGetProperty("guid", out JsonElement gEl) && gEl.ValueKind == JsonValueKind.String) targetGuid = gEl.GetString() ?? string.Empty;
+                        if (root.TryGetProperty("select", out JsonElement sEl)) selectObj = sEl.ValueKind != JsonValueKind.False;
+                        if (root.TryGetProperty("zoom", out JsonElement zEl) && zEl.ValueKind == JsonValueKind.Number && zEl.TryGetSingle(out float zf)) zoomVal = zf;
+                    }
+                }
+                catch { targetGuid = request.Prompt ?? string.Empty; }
+
+                bool focused = navBridge.FocusCanvasObject(targetGuid, out string focusStatus, selectObj, zoomVal);
+                return new HeadlessPromptResponse
+                {
+                    Status = focused ? "ok" : "error",
+                    Summary = focusStatus,
+                    Explanation = JsonSerializer.Serialize(new { ok = focused, status = focusStatus, guid = targetGuid }),
+                    Host = host
+                };
+            }
+
+            if (requestedModeNorm == "rhino_blocks")
+            {
+                bool applyOrg = false;
+                bool purgeUnused = true;
+                bool routeLayers = true;
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(request.Prompt))
+                    {
+                        using JsonDocument pDoc = JsonDocument.Parse(request.Prompt);
+                        JsonElement root = pDoc.RootElement;
+                        if (root.TryGetProperty("apply", out JsonElement aEl)) applyOrg = aEl.ValueKind == JsonValueKind.True;
+                        if (root.TryGetProperty("purgeUnused", out JsonElement pEl)) purgeUnused = pEl.ValueKind != JsonValueKind.False;
+                        if (root.TryGetProperty("routeLayers", out JsonElement rEl)) routeLayers = rEl.ValueKind != JsonValueKind.False;
+                    }
+                }
+                catch { }
+
+                RhinoBlockAuditReport blkReport = new RhinoBlockAuditReport();
+                RhinoApp.InvokeOnUiThread((Action)(() =>
+                {
+                    blkReport = RhinoBlockOrganizerService.AuditOrOrganize(RhinoDoc.ActiveDoc, applyOrg, purgeUnused, routeLayers);
+                }));
+                string blkJson = JsonSerializer.Serialize(blkReport);
+                return new HeadlessPromptResponse
+                {
+                    Status = blkReport.Ok ? "ok" : "error",
+                    Summary = blkReport.Summary,
+                    Explanation = blkJson,
+                    ObjectsModified = blkReport.FixedCount,
+                    BackupFilePath = blkReport.BackupFilePath,
+                    Host = host
+                };
             }
 
             if (requestedModeNorm == "compact_session")

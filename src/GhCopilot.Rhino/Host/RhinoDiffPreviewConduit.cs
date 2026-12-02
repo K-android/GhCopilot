@@ -20,6 +20,9 @@ namespace GhCopilot.Rhino.Host
         private readonly List<GeometryBase> _added = new List<GeometryBase>();
         private readonly List<GeometryBase> _removed = new List<GeometryBase>();
         private BoundingBox _bounds = BoundingBox.Empty;
+        private string _auraState = "idle"; // "idle" | "generating" | "ready" | "error"
+        private string _auraLabel = string.Empty;
+        private DateTime _auraExpiresUtc = DateTime.MinValue;
 
         private readonly DisplayMaterial _addedMaterial = new DisplayMaterial(Color.FromArgb(16, 185, 129), 0.48);
         private readonly DisplayMaterial _removedMaterial = new DisplayMaterial(Color.FromArgb(239, 68, 68), 0.68);
@@ -117,11 +120,29 @@ namespace GhCopilot.Rhino.Host
                 : "No active 3D diff preview to revert.";
         }
 
+        public void SetStatusAura(RhinoDoc? doc, string state, string? label = null, int autoClearSeconds = 0)
+        {
+            lock (_sync)
+            {
+                string norm = (state ?? "idle").Trim().ToLowerInvariant();
+                if (norm != "generating" && norm != "ready" && norm != "error") norm = "idle";
+                _auraState = norm;
+                _auraLabel = string.IsNullOrWhiteSpace(label)
+                    ? (norm == "generating" ? "MANTIS GENERATING..." : (norm == "ready" ? "MANTIS READY" : string.Empty))
+                    : label!.Trim();
+                _auraExpiresUtc = (norm == "idle")
+                    ? DateTime.MinValue
+                    : (autoClearSeconds > 0 ? DateTime.UtcNow.AddSeconds(autoClearSeconds) : DateTime.MaxValue);
+                Enabled = _auraState != "idle" || _added.Count > 0 || _removed.Count > 0;
+            }
+            doc?.Views?.Redraw();
+        }
+
         public void Clear()
         {
             lock (_sync)
             {
-                Enabled = false;
+                Enabled = _auraState != "idle";
                 ActiveSummary = string.Empty;
                 DisposeList(_added);
                 DisposeList(_removed);
@@ -147,6 +168,55 @@ namespace GhCopilot.Rhino.Host
                 DrawSet(e.Display, _removed, _removedMaterial, _removedWire, wireThickness: 1);
                 DrawSet(e.Display, _added, _addedMaterial, _addedWire, wireThickness: 2);
             }
+        }
+
+        protected override void DrawForeground(DrawEventArgs e)
+        {
+            string state;
+            string label;
+            lock (_sync)
+            {
+                if (_auraState != "idle" && _auraExpiresUtc != DateTime.MaxValue && DateTime.UtcNow > _auraExpiresUtc)
+                {
+                    _auraState = "idle";
+                    _auraLabel = string.Empty;
+                    Enabled = _added.Count > 0 || _removed.Count > 0;
+                }
+                state = _auraState;
+                label = _auraLabel;
+            }
+
+            if (state == "idle") return;
+            var rect = e.Viewport.Bounds;
+            if (rect.Width < 40 || rect.Height < 40) return;
+
+            Color borderColor = state == "ready"
+                ? Color.FromArgb(220, 16, 185, 129)
+                : Color.FromArgb(225, 239, 68, 68);
+
+            try
+            {
+                int pad = 3;
+                var p1 = new System.Drawing.Point(rect.Left + pad, rect.Top + pad);
+                var p2 = new System.Drawing.Point(rect.Right - pad, rect.Top + pad);
+                var p3 = new System.Drawing.Point(rect.Right - pad, rect.Bottom - pad);
+                var p4 = new System.Drawing.Point(rect.Left + pad, rect.Bottom - pad);
+                e.Display.Draw2dLine(p1, p2, borderColor, 3f);
+                e.Display.Draw2dLine(p2, p3, borderColor, 3f);
+                e.Display.Draw2dLine(p3, p4, borderColor, 3f);
+                e.Display.Draw2dLine(p4, p1, borderColor, 3f);
+
+                if (!string.IsNullOrWhiteSpace(label))
+                {
+                    e.Display.Draw2dText(
+                        label,
+                        borderColor,
+                        new Point2d(rect.Right - 140, rect.Top + 20),
+                        middleJustified: false,
+                        height: 13);
+                }
+            }
+            catch { }
         }
 
         private static void DrawSet(

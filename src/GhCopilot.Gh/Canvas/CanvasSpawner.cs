@@ -468,7 +468,7 @@ namespace GhCopilot.Gh.Canvas
             {
                 panel.SetUserText(node.Settings.Text);
             }
-            else if (node.Settings.Text != null && PythonScriptSpawner.IsPythonScriptObject(instance))
+            else if (node.Settings.Text != null && PythonScriptSpawner.IsScriptObject(instance))
             {
                 PythonScriptSpawner.TryUpdateCode(instance, node.Settings.Text);
             }

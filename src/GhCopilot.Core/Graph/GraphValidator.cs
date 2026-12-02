@@ -63,6 +63,9 @@ namespace GhCopilot.Core.Graph
             (new Regex(@"\b(?:import|from)\s+(?:os|sys|subprocess|socket|urllib|requests|http|ftplib|shutil|pathlib|ctypes|winreg|pickle|marshal|importlib|webbrowser|tempfile|glob|multiprocessing|threading)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled), "Restricted Python module import (OS, filesystem, network, process, or dynamic loading)."),
             (new Regex(@"\b(?:__import__|eval|exec|compile|open|execfile|getattr|setattr)\s*\(", RegexOptions.IgnoreCase | RegexOptions.Compiled), "Dynamic code execution, reflection, or file I/O call is forbidden."),
             (new Regex(@"\bSystem\.(?:IO|Net|Diagnostics|Reflection|Runtime\.InteropServices)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled), ".NET filesystem, network, process, reflection, or interop namespace is forbidden."),
+            (new Regex(@"\bProcess\.Start\b", RegexOptions.IgnoreCase | RegexOptions.Compiled), "Spawning external processes from a script component is forbidden."),
+            (new Regex(@"\b(?:File|Directory)\.(?:ReadAllText|ReadAllBytes|WriteAllText|WriteAllBytes|Delete|Move|Copy|Open|CreateDirectory|GetFiles)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled), "Direct file/directory I/O inside a Grasshopper script component is forbidden."),
+            (new Regex(@"\bDllImport\b|\bAssembly\.Load(?:From|File)?\b", RegexOptions.IgnoreCase | RegexOptions.Compiled), "Native P/Invoke or dynamic assembly loading is forbidden."),
             (new Regex(@"\bRhino\.RhinoApp\.RunScript\b|\bRhinoApp\.RunScript\b", RegexOptions.IgnoreCase | RegexOptions.Compiled), "Executing arbitrary Rhino command macros from generated script is forbidden.")
         };
 
@@ -324,7 +327,7 @@ namespace GhCopilot.Core.Graph
         {
             if (string.IsNullOrWhiteSpace(code))
             {
-                return "Script block must contain non-empty Python 3 code.";
+                return "Script block must contain non-empty script code.";
             }
 
             foreach ((Regex pattern, string reason) in UnsafeScriptPatterns)

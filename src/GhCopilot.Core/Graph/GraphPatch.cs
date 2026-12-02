@@ -564,9 +564,11 @@ namespace GhCopilot.Core.Graph
         private static bool IsSlider(ComponentRecord record) =>
             string.Equals(record.Name, "Number Slider", StringComparison.OrdinalIgnoreCase);
 
-        private static bool IsPythonScript(ComponentRecord record) =>
+        private static bool IsScriptComponent(ComponentRecord record) =>
             record.Name != null &&
-            record.Name.IndexOf("Python", StringComparison.OrdinalIgnoreCase) >= 0;
+            (record.Name.IndexOf("Python", StringComparison.OrdinalIgnoreCase) >= 0 ||
+             record.Name.IndexOf("C#", StringComparison.OrdinalIgnoreCase) >= 0 ||
+             record.Name.IndexOf("CSharp", StringComparison.OrdinalIgnoreCase) >= 0);
 
         private static string? ValidateSettings(StateNode node, NodeSettings? supplied, bool requireSettings)
         {
@@ -578,10 +580,10 @@ namespace GhCopilot.Core.Graph
                 return "Settings must contain at least one change.";
             if (numeric && !IsSlider(node.Record)) return "Numeric settings are allowed only on Number Slider nodes.";
             bool isPanel = string.Equals(node.Record.Name, "Panel", StringComparison.OrdinalIgnoreCase);
-            bool isPython = IsPythonScript(node.Record);
-            if (supplied.Text != null && !isPanel && !isPython)
-                return "Text is allowed only on Panel or Python Script nodes.";
-            if (supplied.Text != null && isPython)
+            bool isScript = IsScriptComponent(node.Record);
+            if (supplied.Text != null && !isPanel && !isScript)
+                return "Text is allowed only on Panel or Script (Python / C#) nodes.";
+            if (supplied.Text != null && isScript)
             {
                 string? scriptError = GraphValidator.ValidateScriptCodeOnly(supplied.Text);
                 if (scriptError != null) return scriptError;

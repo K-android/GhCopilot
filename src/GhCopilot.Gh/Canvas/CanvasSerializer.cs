@@ -339,7 +339,7 @@ namespace GhCopilot.Gh.Canvas
                     Nickname = string.IsNullOrWhiteSpace(panel.NickName) ? null : panel.NickName
                 };
             }
-            else if (GhCopilot.Gh.Script.PythonScriptSpawner.IsPythonScriptObject(obj))
+            else if (GhCopilot.Gh.Script.PythonScriptSpawner.IsScriptObject(obj))
             {
                 string? code = GhCopilot.Gh.Script.PythonScriptSpawner.TryExtractCode(obj);
                 if (!string.IsNullOrWhiteSpace(code))

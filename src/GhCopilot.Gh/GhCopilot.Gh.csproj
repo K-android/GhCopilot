@@ -31,6 +31,7 @@
   <ItemGroup>
     <Compile Include="..\GhCopilot.Rhino\Host\RhinoActionExecutor.cs" Link="Host\RhinoActionExecutor.cs" />
     <Compile Include="..\GhCopilot.Rhino\Host\RhinoBimSyncInspector.cs" Link="Host\RhinoBimSyncInspector.cs" />
+    <Compile Include="..\GhCopilot.Rhino\Host\RhinoBlockOrganizerService.cs" Link="Host\RhinoBlockOrganizerService.cs" />
     <Compile Include="..\GhCopilot.Rhino\Host\RhinoDiffPreviewConduit.cs" Link="Host\RhinoDiffPreviewConduit.cs" />
     <Compile Include="..\GhCopilot.Rhino\Host\RhinoHostBridge.cs" Link="Host\RhinoHostBridge.cs" />
     <Compile Include="..\GhCopilot.Rhino\Host\RhinoLiveScriptManager.cs" Link="Host\RhinoLiveScriptManager.cs" />
