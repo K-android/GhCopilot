@@ -15,6 +15,7 @@ namespace GhCopilot.Rhino
     /// </summary>
     public sealed class GhCopilotRhinoPlugIn : PlugIn
     {
+        private readonly object _headlessLock = new object();
         private HeadlessBridgeServer? _headlessServer;
 
         public GhCopilotRhinoPlugIn()
@@ -25,6 +26,26 @@ namespace GhCopilot.Rhino
         public static GhCopilotRhinoPlugIn? Instance { get; private set; }
 
         public override PlugInLoadTime LoadTime => PlugInLoadTime.AtStartup;
+
+        public bool EnsureHeadlessServerRunning()
+        {
+            lock (_headlessLock)
+            {
+                try
+                {
+                    if (_headlessServer != null) return true;
+                    if (!AppSettings.Load().EnableHeadlessBridge) return false;
+                    _headlessServer = new HeadlessBridgeServer();
+                    _headlessServer.Start();
+                    return true;
+                }
+                catch (Exception headlessEx)
+                {
+                    StartupDiagnostics.Write("Headless bridge initialization warning (panel will still register).", headlessEx);
+                    return false;
+                }
+            }
+        }
 
         protected override LoadReturnCode OnLoad(ref string errorMessage)
         {
@@ -44,25 +65,22 @@ namespace GhCopilot.Rhino
                     StartupDiagnostics.Write("Rhino direct bridge initialization warning (panel will still register).", bridgeEx);
                 }
 
+                EnsureHeadlessServerRunning();
+
                 try
                 {
-                    if (AppSettings.Load().EnableHeadlessBridge)
-                    {
-                        _headlessServer = new HeadlessBridgeServer();
-                        _headlessServer.Start();
-                    }
+                    Panels.RegisterPanel(
+                        this,
+                        typeof(CopilotDockPanel),
+                        PluginConstants.ProductName,
+                        SystemIcons.Application);
+                    StartupDiagnostics.Write("Rhino dock panel registration completed.");
                 }
-                catch (Exception headlessEx)
+                catch (Exception panelEx)
                 {
-                    StartupDiagnostics.Write("Headless bridge initialization warning (panel will still register).", headlessEx);
+                    StartupDiagnostics.Write("Rhino dock panel registration warning (headless bridge remains active).", panelEx);
                 }
 
-                Panels.RegisterPanel(
-                    this,
-                    typeof(CopilotDockPanel),
-                    PluginConstants.ProductName,
-                    SystemIcons.Application);
-                StartupDiagnostics.Write("Rhino dock panel registration completed.");
                 return LoadReturnCode.Success;
             }
             catch (Exception ex)
@@ -76,14 +94,17 @@ namespace GhCopilot.Rhino
 
         protected override void OnShutdown()
         {
-            try
+            lock (_headlessLock)
             {
-                _headlessServer?.Dispose();
-                _headlessServer = null;
-            }
-            catch (Exception)
-            {
-                // Ignore shutdown cleanup errors.
+                try
+                {
+                    _headlessServer?.Dispose();
+                    _headlessServer = null;
+                }
+                catch (Exception)
+                {
+                    // Ignore shutdown cleanup errors.
+                }
             }
 
             base.OnShutdown();
