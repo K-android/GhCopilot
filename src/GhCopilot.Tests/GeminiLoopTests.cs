@@ -185,6 +185,7 @@ namespace GhCopilot.Tests
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "GhCopilotTests_" + Guid.NewGuid().ToString("N"));
             string logPath = Path.Combine(tempDir, "runs.jsonl");
+            string auditLogPath = Path.Combine(tempDir, "sent-payloads.jsonl");
 
             try
             {
@@ -215,7 +216,8 @@ namespace GhCopilot.Tests
                     "gemini-3.6-flash",
                     "circle with a radius slider",
                     CreateShortlist(),
-                    logFilePath: logPath);
+                    logFilePath: logPath,
+                    auditLogPath: auditLogPath);
 
                 Assert.True(result.IsSuccess);
                 Assert.Equal(1, result.AttemptsUsed);
@@ -238,6 +240,7 @@ namespace GhCopilot.Tests
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "GhCopilotTests_" + Guid.NewGuid().ToString("N"));
             string logPath = Path.Combine(tempDir, "runs.jsonl");
+            string auditLogPath = Path.Combine(tempDir, "sent-payloads.jsonl");
 
             try
             {
@@ -275,7 +278,8 @@ namespace GhCopilot.Tests
                     "gemini-3.6-flash",
                     "circle with a radius slider",
                     CreateShortlist(),
-                    logFilePath: logPath);
+                    logFilePath: logPath,
+                    auditLogPath: auditLogPath);
 
                 Assert.True(result.IsSuccess);
                 Assert.Equal(2, result.AttemptsUsed);
@@ -293,6 +297,7 @@ namespace GhCopilot.Tests
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "GhCopilotTests_" + Guid.NewGuid().ToString("N"));
             string logPath = Path.Combine(tempDir, "runs.jsonl");
+            string auditLogPath = Path.Combine(tempDir, "sent-payloads.jsonl");
 
             try
             {
@@ -332,7 +337,8 @@ namespace GhCopilot.Tests
                     "gemini-3.6-flash",
                     "circle with a radius slider",
                     CreateShortlist(),
-                    logFilePath: logPath);
+                    logFilePath: logPath,
+                    auditLogPath: auditLogPath);
 
                 Assert.False(result.IsSuccess);
                 Assert.Equal(3, calls); // 1 initial + 2 retries
@@ -377,6 +383,7 @@ namespace GhCopilot.Tests
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "GhCopilotTests_" + Guid.NewGuid().ToString("N"));
             string logPath = Path.Combine(tempDir, "runs.jsonl");
+            string auditLogPath = Path.Combine(tempDir, "sent-payloads.jsonl");
 
             try
             {
@@ -422,7 +429,8 @@ namespace GhCopilot.Tests
                     CreateShortlist(),
                     currentSpec,
                     new[] { "[Error] Circle: Radius must be greater than zero." },
-                    logFilePath: logPath);
+                    logFilePath: logPath,
+                    auditLogPath: auditLogPath);
 
                 Assert.True(result.IsSuccess);
                 Assert.NotNull(result.Spec);

@@ -391,7 +391,17 @@ namespace GhCopilot.Tests
             finally
             {
                 Environment.SetEnvironmentVariable(SharedCopilotPaths.HomeEnvVarName, previousHome);
-                if (Directory.Exists(tempHome)) Directory.Delete(tempHome, true);
+                for (int attempt = 0; attempt < 3 && Directory.Exists(tempHome); attempt++)
+                {
+                    try
+                    {
+                        Directory.Delete(tempHome, true);
+                    }
+                    catch (IOException)
+                    {
+                        System.Threading.Thread.Sleep(25);
+                    }
+                }
             }
         }
 
