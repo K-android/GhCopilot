@@ -107,16 +107,42 @@ namespace GhCopilot.Core.Rhino
         public const string ToolCleanupRhinoModel = "cleanup_rhino_model";
         public const string ToolOrganizeGrasshopperCanvas = "organize_grasshopper_canvas";
         public const string ToolNavigateGrasshopperCanvas = "navigate_grasshopper_canvas";
+        public const string ToolCaptureGrasshopperCanvas = "capture_grasshopper_canvas";
         public const string ToolCaptureRhinoViewport = "capture_rhino_viewport";
         public const string ToolInspectBimSyncState = "inspect_bim_sync_state";
         public const string ToolLookupRhinoApi = "lookup_rhino_api";
+        public const string ToolReadKnowledgeSkill = "read_knowledge_skill";
+        public const string ToolBuildFromImageSpec = "build_from_image_spec";
         public const string ToolFinishWithResponse = "finish_with_response";
         public const string ToolAskUserOptions = "ask_user_options";
+
+        private static readonly HashSet<string> ReadOnlyLearnToolNames = new HashSet<string>(
+            new[]
+            {
+                ToolInspectRhinoScene,
+                ToolInspectRhinoSelection,
+                ToolInspectBimSyncState,
+                ToolLookupRhinoApi,
+                ToolReadKnowledgeSkill,
+                ToolCaptureRhinoViewport,
+                ToolCaptureGrasshopperCanvas,
+                ToolNavigateGrasshopperCanvas,
+                ToolFinishWithResponse,
+                ToolAskUserOptions
+            },
+            StringComparer.OrdinalIgnoreCase);
 
         private static readonly JsonSerializerOptions ParseOptions = new JsonSerializerOptions
         {
             PropertyNameCaseInsensitive = true
         };
+
+        public static List<LlmToolDeclaration> BuildReadOnlyLearnToolDeclarations()
+        {
+            return BuildToolDeclarations()
+                .Where(d => !string.IsNullOrWhiteSpace(d.Name) && ReadOnlyLearnToolNames.Contains(d.Name))
+                .ToList();
+        }
 
         public static List<LlmToolDeclaration> BuildToolDeclarations()
         {
@@ -202,7 +228,7 @@ namespace GhCopilot.Core.Rhino
                 new LlmToolDeclaration
                 {
                     Name = ToolCaptureRhinoViewport,
-                    Description = "Capture a live PNG render of the active Rhino viewport (or a named view such as Perspective/Top/Front/Right) and attach it directly to your visual context so you can visually verify geometry edits, check for protruding walls/overlaps, or inspect alignment before finishing.",
+                    Description = "Capture a live PNG render of the active Rhino viewport (or a named view such as Perspective/Top/Front/Right) and attach it directly to your visual context. Use mode='current' (default) to see what the user sees including GH previews/highlights, or mode='framed_objects' with optional objectIds to frame specific objects cleanly and inspect proportions/alignment.",
                     ParametersSchemaJson = JsonSerializer.Serialize(new
                     {
                         type = "object",
@@ -218,10 +244,56 @@ namespace GhCopilot.Core.Rhino
                                 type = "string",
                                 description = "Optional camera framing before capture: 'none', 'selected', or 'extents' (default 'none')."
                             },
+                            mode = new
+                            {
+                                type = "string",
+                                @enum = new[] { "current", "framed_objects" },
+                                description = "'current' preserves live viewport framing and overlays; 'framed_objects' cleanly frames objectIds/selection and restores camera afterward."
+                            },
+                            objectIds = new
+                            {
+                                type = "array",
+                                items = new { type = "string" },
+                                description = "Optional Rhino object GUIDs to frame cleanly when mode='framed_objects'."
+                            },
+                            hideGrid = new
+                            {
+                                type = "boolean",
+                                description = "Optional true to omit construction grid and world axes in clean captures."
+                            },
                             width = new
                             {
                                 type = "integer",
                                 description = "Max image width in pixels (320..1280, default 768)."
+                            }
+                        }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolCaptureGrasshopperCanvas,
+                    Description = "Capture a live PNG screenshot of the open Grasshopper 2D node/wire canvas (entire extents, selected components, current viewport, or specific node GUIDs) and attach it directly to your visual context so you can inspect wiring readability, overlap, and group hygiene.",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            scope = new
+                            {
+                                type = "string",
+                                @enum = new[] { "extents", "selected", "viewport", "nodes" },
+                                description = "Canvas capture scope: 'extents' (entire GH graph), 'selected' (selected components), 'viewport' (current canvas pan/zoom), or 'nodes' (matching nodeGuids)."
+                            },
+                            nodeGuids = new
+                            {
+                                type = "array",
+                                items = new { type = "string" },
+                                description = "Optional GH component/group InstanceGuids when scope='nodes'."
+                            },
+                            width = new
+                            {
+                                type = "integer",
+                                description = "Max image width in pixels (320..1600, default 1024)."
                             }
                         }
                     })
@@ -264,6 +336,52 @@ namespace GhCopilot.Core.Rhino
                             }
                         },
                         required = new[] { "query" }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolReadKnowledgeSkill,
+                    Description = "Lazy-load the full SKILL.md guide or a bundled reference markdown recipe from Mantis Knowledge Book by slug (e.g. 'facade-panelization', 'rhino-2d-drawings', 'cnc-cut-parts', 'rhino-inside-revit', 'grasshopper-authoring', 'image-to-rhino', or 'user-preferences').",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            slugOrId = new
+                            {
+                                type = "string",
+                                description = "Skill slug or id (e.g. 'facade-panelization', 'image-to-rhino', or 'user-preferences')."
+                            },
+                            filePath = new
+                            {
+                                type = "string",
+                                description = "Optional bundled relative path inside the skill (omit or pass 'SKILL.md' for main guide, or pass e.g. 'references/panels-and-perforations.md')."
+                            }
+                        },
+                        required = new[] { "slugOrId" }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolBuildFromImageSpec,
+                    Description = "Validate and build an editable 3D Rhino primitive blockout (box, cylinder, sphere, cone, pipe with absolute world coordinates) directly from a structured ImageBlockoutSpec JSON derived from a reference image, organize onto layers, tag UserText, save the spec in the per-document workspace, and zoom extents.",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            specJson = new
+                            {
+                                type = "string",
+                                description = "JSON string matching ImageBlockoutSpec schema (name, units, dimensionMode, targetMaxDimension, components[])."
+                            },
+                            saveToWorkspace = new
+                            {
+                                type = "boolean",
+                                description = "Save validated spec JSON under the active document workspace image-specs folder (default true)."
+                            }
+                        },
+                        required = new[] { "specJson" }
                     })
                 },
                 new LlmToolDeclaration

@@ -11,6 +11,8 @@ namespace GhCopilot.Core.Rhino
         public string Id { get; set; } = string.Empty;
         public string Slug { get; set; } = string.Empty;
         public string Title { get; set; } = string.Empty;
+        public string Library { get; set; } = string.Empty;
+        public string Applicability { get; set; } = string.Empty;
         public string Summary { get; set; } = string.Empty;
         public string WhenToUse { get; set; } = string.Empty;
         public string TriggerPrompt { get; set; } = string.Empty;
@@ -18,20 +20,50 @@ namespace GhCopilot.Core.Rhino
         public List<string> Steps { get; set; } = new List<string>();
         public List<string> Tags { get; set; } = new List<string>();
         public string MarkdownContent { get; set; } = string.Empty;
+        public Dictionary<string, string> Files { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    public sealed class RhinoSkillReadResult
+    {
+        public bool Ok { get; set; }
+        public string Id { get; set; } = string.Empty;
+        public string Slug { get; set; } = string.Empty;
+        public string Title { get; set; } = string.Empty;
+        public string Library { get; set; } = string.Empty;
+        public string Path { get; set; } = "SKILL.md";
+        public string Content { get; set; } = string.Empty;
+        public List<string> AvailableFiles { get; set; } = new List<string>();
+        public string Error { get; set; } = string.Empty;
     }
 
     /// <summary>
-    /// Curated library of 18 battle-tested RhinoCommon / Grasshopper engineering recipes and API pitfall rules
-    /// distilled from official McNeel samples and Rhino.Inside.Revit best practices.
+    /// Curated library of 18 battle-tested Starter recipes + 6 multi-file Mantis Pro skill bundles
+    /// covering facade panelization, 2D drawings, CNC cut prep, Rhino.Inside.Revit, Grasshopper trees/GH2, and image-to-Rhino blockouts.
     /// </summary>
     public static class RhinoKnowledgePack
     {
+        public const string StarterLibraryName = "Built-in Starter Pack";
+        public const string MantisProLibraryName = "Mantis Pro Skills";
+
         private static readonly HashSet<string> StopWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "the", "and", "for", "with", "from", "this", "that", "into", "onto", "please", "can", "you",
             "rhino", "mantis", "make", "create", "all", "selected", "active", "model", "object", "objects",
             "using", "use", "run", "now", "here", "there", "some", "any", "our", "your", "how", "what"
         };
+
+        private sealed class PreparedEntry
+        {
+            public RhinoKnowledgeEntry Entry { get; set; } = null!;
+            public string NormTitle { get; set; } = string.Empty;
+            public string NormTrigger { get; set; } = string.Empty;
+            public string TitleText { get; set; } = string.Empty;
+            public string MetaText { get; set; } = string.Empty;
+            public string BodyText { get; set; } = string.Empty;
+            public HashSet<string> TitleTokens { get; set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public HashSet<string> MetaTokens { get; set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public HashSet<string> BodyTokens { get; set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
 
         public static IReadOnlyList<RhinoKnowledgeEntry> All { get; } = BuildEntries();
 
@@ -48,45 +80,201 @@ namespace GhCopilot.Core.Rhino
                 return new List<RhinoKnowledgeEntry>();
             }
 
-            var scored = new List<KeyValuePair<RhinoKnowledgeEntry, double>>();
+            string normQuery = NormalizeSearchText(queryPrompt!);
+            var prepared = new List<PreparedEntry>(All.Count);
             foreach (RhinoKnowledgeEntry entry in All)
             {
-                double score = 0.0;
-                string titleTags = $"{entry.Title} {entry.Summary} {entry.WhenToUse} {string.Join(" ", entry.Tags)}".ToLowerInvariant();
+                string normTitle = NormalizeSearchText(entry.Title);
+                string normTrigger = NormalizeSearchText(entry.TriggerPrompt);
+                string slugWords = (entry.Slug ?? entry.Id ?? string.Empty).Replace('-', ' ').Replace('_', ' ');
+                string titleText = NormalizeSearchText($"{entry.Title} {entry.TriggerPrompt} {slugWords}");
+                string metaText = NormalizeSearchText($"{entry.WhenToUse} {entry.Summary} {entry.Applicability} {string.Join(" ", entry.Tags)} {string.Join(" ", entry.Ops)}");
                 string mdHead = entry.MarkdownContent.Length > 900 ? entry.MarkdownContent.Substring(0, 900) : entry.MarkdownContent;
-                string haystack = $"{titleTags} {entry.TriggerPrompt} {string.Join(" ", entry.Ops)} {mdHead}".ToLowerInvariant();
+                string bodyText = NormalizeSearchText(mdHead);
 
-                foreach (string term in queryTerms)
+                prepared.Add(new PreparedEntry
                 {
-                    if (haystack.IndexOf(term, StringComparison.Ordinal) >= 0)
+                    Entry = entry,
+                    NormTitle = normTitle,
+                    NormTrigger = normTrigger,
+                    TitleText = titleText,
+                    MetaText = metaText,
+                    BodyText = bodyText,
+                    TitleTokens = TokenizeNormalized(titleText),
+                    MetaTokens = TokenizeNormalized(metaText),
+                    BodyTokens = TokenizeNormalized(bodyText)
+                });
+            }
+
+            int corpusSize = prepared.Count;
+            double[] termIdfs = new double[queryTerms.Count];
+            for (int i = 0; i < queryTerms.Count; i++)
+            {
+                string term = queryTerms[i];
+                int df = 0;
+                foreach (PreparedEntry p in prepared)
+                {
+                    if (ScoreTermMatch(term, p.TitleText, p.TitleTokens) > 0 ||
+                        ScoreTermMatch(term, p.MetaText, p.MetaTokens) > 0 ||
+                        ScoreTermMatch(term, p.BodyText, p.BodyTokens) > 0)
                     {
-                        score += 2.0;
-                        if (titleTags.IndexOf(term, StringComparison.Ordinal) >= 0)
-                        {
-                            score += 1.0;
-                        }
+                        df++;
                     }
-                    else if (term.Length > 4)
+                }
+                termIdfs[i] = 1.0 + Math.Log((double)(corpusSize + 1) / (df + 1));
+            }
+
+            var scored = new List<KeyValuePair<RhinoKnowledgeEntry, double>>();
+            foreach (PreparedEntry item in prepared)
+            {
+                double lexicalScore = 0.0;
+                int titleHits = 0;
+                for (int i = 0; i < queryTerms.Count; i++)
+                {
+                    string term = queryTerms[i];
+                    double titleMatch = ScoreTermMatch(term, item.TitleText, item.TitleTokens);
+                    double metaMatch = ScoreTermMatch(term, item.MetaText, item.MetaTokens);
+                    double bodyMatch = ScoreTermMatch(term, item.BodyText, item.BodyTokens);
+                    double termScore = (titleMatch * 3.0) + (metaMatch * 1.5) + (bodyMatch * 0.5);
+                    if (termScore <= 0.0) continue;
+                    if (titleMatch > 0.0) titleHits++;
+                    lexicalScore += termScore * termIdfs[i];
+                }
+
+                if (lexicalScore <= 0.0) continue;
+
+                double score = lexicalScore;
+                if (normQuery.Length >= 8)
+                {
+                    if (!string.IsNullOrEmpty(item.NormTitle) &&
+                        (string.Equals(item.NormTitle, normQuery, StringComparison.Ordinal) ||
+                         item.NormTitle.IndexOf(normQuery, StringComparison.Ordinal) >= 0 ||
+                         normQuery.IndexOf(item.NormTitle, StringComparison.Ordinal) >= 0))
                     {
-                        string stem = term.Substring(0, term.Length - 1);
-                        if (haystack.IndexOf(stem, StringComparison.Ordinal) >= 0)
-                        {
-                            score += 1.0;
-                        }
+                        score += 6.0;
+                    }
+                    else if (!string.IsNullOrEmpty(item.NormTrigger) &&
+                             (string.Equals(item.NormTrigger, normQuery, StringComparison.Ordinal) ||
+                              item.NormTrigger.IndexOf(normQuery, StringComparison.Ordinal) >= 0 ||
+                              normQuery.IndexOf(item.NormTrigger, StringComparison.Ordinal) >= 0))
+                    {
+                        score += 5.0;
                     }
                 }
 
-                if (score > 0.0)
+                if (titleHits > 0 && item.TitleTokens.Count > 0)
                 {
-                    scored.Add(new KeyValuePair<RhinoKnowledgeEntry, double>(entry, score));
+                    score += ((double)titleHits / queryTerms.Count) * 3.0 + ((double)titleHits / Math.Max(1, item.TitleTokens.Count)) * 1.5;
                 }
+
+                scored.Add(new KeyValuePair<RhinoKnowledgeEntry, double>(item.Entry, score));
             }
 
             return scored
                 .OrderByDescending(kv => kv.Value)
+                .ThenBy(kv => kv.Key.Id, StringComparer.OrdinalIgnoreCase)
                 .Take(topK)
                 .Select(kv => kv.Key)
                 .ToList();
+        }
+
+        public static RhinoSkillReadResult ReadSkillFile(string? slugOrId, string? relativePath = null)
+        {
+            string key = (slugOrId ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(key))
+            {
+                return new RhinoSkillReadResult { Ok = false, Error = "Provide a skill slug or id." };
+            }
+
+            RhinoKnowledgeEntry? match = All.FirstOrDefault(e =>
+                string.Equals(e.Slug, key, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(e.Id, key, StringComparison.OrdinalIgnoreCase));
+
+            if (match == null)
+            {
+                match = All.FirstOrDefault(e =>
+                    (!string.IsNullOrEmpty(e.Slug) && e.Slug.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    e.Id.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    e.Title.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0);
+            }
+
+            if (match == null)
+            {
+                return new RhinoSkillReadResult { Ok = false, Error = $"No Mantis knowledge skill matched '{key}'." };
+            }
+
+            var available = new List<string> { "SKILL.md" };
+            if (match.Files != null)
+            {
+                foreach (string f in match.Files.Keys.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                {
+                    if (!string.Equals(f, "SKILL.md", StringComparison.OrdinalIgnoreCase))
+                        available.Add(f);
+                }
+            }
+
+            string reqPath = (relativePath ?? string.Empty).Replace('\\', '/').Trim().TrimStart('/');
+            if (string.IsNullOrEmpty(reqPath) || string.Equals(reqPath, "SKILL.md", StringComparison.OrdinalIgnoreCase))
+            {
+                return new RhinoSkillReadResult
+                {
+                    Ok = true,
+                    Id = match.Id,
+                    Slug = match.Slug,
+                    Title = match.Title,
+                    Library = string.IsNullOrWhiteSpace(match.Library) ? StarterLibraryName : match.Library,
+                    Path = "SKILL.md",
+                    Content = match.MarkdownContent,
+                    AvailableFiles = available
+                };
+            }
+
+            if (match.Files != null)
+            {
+                if (match.Files.TryGetValue(reqPath, out string? exactContent))
+                {
+                    return new RhinoSkillReadResult
+                    {
+                        Ok = true,
+                        Id = match.Id,
+                        Slug = match.Slug,
+                        Title = match.Title,
+                        Library = string.IsNullOrWhiteSpace(match.Library) ? StarterLibraryName : match.Library,
+                        Path = reqPath,
+                        Content = exactContent,
+                        AvailableFiles = available
+                    };
+                }
+
+                string? fuzzyKey = match.Files.Keys.FirstOrDefault(k =>
+                    k.EndsWith("/" + reqPath, StringComparison.OrdinalIgnoreCase) ||
+                    k.IndexOf(reqPath, StringComparison.OrdinalIgnoreCase) >= 0);
+                if (!string.IsNullOrEmpty(fuzzyKey))
+                {
+                    return new RhinoSkillReadResult
+                    {
+                        Ok = true,
+                        Id = match.Id,
+                        Slug = match.Slug,
+                        Title = match.Title,
+                        Library = string.IsNullOrWhiteSpace(match.Library) ? StarterLibraryName : match.Library,
+                        Path = fuzzyKey!,
+                        Content = match.Files[fuzzyKey!],
+                        AvailableFiles = available
+                    };
+                }
+            }
+
+            return new RhinoSkillReadResult
+            {
+                Ok = false,
+                Id = match.Id,
+                Slug = match.Slug,
+                Title = match.Title,
+                Library = string.IsNullOrWhiteSpace(match.Library) ? StarterLibraryName : match.Library,
+                AvailableFiles = available,
+                Error = $"File '{reqPath}' not found inside skill '{match.Slug}'. Available: {string.Join(", ", available)}"
+            };
         }
 
         public static string FormatForPrompt(IReadOnlyList<RhinoKnowledgeEntry>? entries)
@@ -98,6 +286,7 @@ namespace GhCopilot.Core.Rhino
 
             var sb = new StringBuilder();
             sb.AppendLine("[CURATED RHINO/GH RECIPES & PITFALLS — APPLY IF RELEVANT]:");
+            bool hasBundledRefs = false;
             foreach (RhinoKnowledgeEntry entry in entries.Take(3))
             {
                 string guide = (entry.MarkdownContent ?? string.Empty).Replace("\r", " ").Replace("\n", " ").Trim();
@@ -105,9 +294,50 @@ namespace GhCopilot.Core.Rhino
                 {
                     guide = guide.Substring(0, 420) + "...";
                 }
-                sb.AppendLine($"- [{entry.Title}] when: {entry.WhenToUse} | guide: {guide}");
+                string filesNote = string.Empty;
+                if (entry.Files != null && entry.Files.Count > 0)
+                {
+                    hasBundledRefs = true;
+                    filesNote = $" | files(slug={entry.Slug}): {string.Join(", ", entry.Files.Keys.Take(4))}";
+                }
+                sb.AppendLine($"- [{entry.Title}] when: {entry.WhenToUse} | guide: {guide}{filesNote}");
+            }
+            if (hasBundledRefs)
+            {
+                sb.AppendLine("Tip: Call read_knowledge_skill(slug, filePath) whenever you need a bundled reference recipe.");
             }
             return sb.ToString().TrimEnd();
+        }
+
+        private static string NormalizeSearchText(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+            return Regex.Replace(text.ToLowerInvariant(), @"[^a-z0-9]+", " ").Trim();
+        }
+
+        private static HashSet<string> TokenizeNormalized(string normalizedField)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(normalizedField)) return set;
+            foreach (string token in normalizedField.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (token.Length >= 3 && !StopWords.Contains(token))
+                    set.Add(token);
+            }
+            return set;
+        }
+
+        private static double ScoreTermMatch(string term, string normalizedField, HashSet<string> fieldTokens)
+        {
+            if (string.IsNullOrEmpty(normalizedField) || string.IsNullOrEmpty(term)) return 0.0;
+            if ((fieldTokens != null && fieldTokens.Contains(term)) ||
+                (" " + normalizedField + " ").IndexOf(" " + term + " ", StringComparison.Ordinal) >= 0)
+                return 1.0;
+            if (term.Length > 4 && normalizedField.IndexOf(term.Substring(0, term.Length - 1), StringComparison.Ordinal) >= 0)
+                return 0.65;
+            if (normalizedField.IndexOf(term, StringComparison.Ordinal) >= 0)
+                return 0.5;
+            return 0.0;
         }
 
         private static List<string> ExtractKeywords(string text)
@@ -442,6 +672,159 @@ namespace GhCopilot.Core.Rhino
                     },
                     Tags = new List<string> { "revit", "rhino.inside", "rir", "directshape", "transfer", "export", "solid", "clean", "sliver", "handoff" },
                     MarkdownContent = "## Recipe: Clean Geometry for Revit / RiR\n- Revit rejects Rhino solids with edges shorter than ~1/32 inch (0.8 mm), open Breps, or self-intersecting faces.\n- Before exporting/transferring: convert Extrusions with `.ToBrep()`, run `b.CapPlanarHoles(tol)`, `b.MergeCoplanarFaces(tol)`, `b.Faces.ShrinkFaces()`, and enforce outward orientation (`if b.IsSolid and b.SolidOrientation == rg.BrepSolidOrientation.Inward: b.Flip()`).\n- Report any remaining open Breps or short edges (`edge.GetLength() < short_edge_tol`) before sending to Revit."
+                },
+
+                // --- 6 Clean-Room Mantis Pro Multi-File Skill Bundles ---
+                new RhinoKnowledgeEntry
+                {
+                    Id = "mantis-pro-facade-panelization",
+                    Slug = "facade-panelization",
+                    Library = MantisProLibraryName,
+                    Applicability = "Rhino 7 / 8 / 9 + Grasshopper 1 — Curtain Walls, Cladding & Architectural Facades",
+                    Title = "Facade Panelization, Perforations & Bay-Aligned Fins",
+                    Summary = "Panelize verified trimmed/untrimmed wall and canopy surfaces using real physical dimensions, U/V outward normal checks, perforation gradients, and bay-aligned structural fins.",
+                    WhenToUse = "When panelizing Rhino wall/facade surfaces, creating perforated rainscreens, or laying out mullion fins along curved or trimmed faces.",
+                    TriggerPrompt = "Panelize selected facade surfaces with physical panel dimensions, perforation gradient, and bay-aligned fins",
+                    Ops = new List<string> { "inspect_rhino_selection", "run_rhino_python", "read_knowledge_skill", "capture_rhino_viewport" },
+                    Steps = new List<string>
+                    {
+                        "Inspect selected face GUIDs, document units, outward normal orientation, and trim loops before subdividing.",
+                        "Load references/panels-and-perforations.md or references/fins-and-infill.md via read_knowledge_skill for exact RhinoCommon subdivision & trim clipping rules.",
+                        "Verify zero invalid Breps and capture a framed viewport render to confirm panel seam alignment."
+                    },
+                    Tags = new List<string> { "facade", "panelize", "panelization", "perforation", "porosity", "fins", "cladding", "curtain", "mullion", "uv", "trim" },
+                    MarkdownContent = "## Facade Panelization, Perforations & Fins\n- Always query verified face identities (`inspect_rhino_selection`) rather than assuming an axis-aligned bounding box.\n- Distinguish **physical pitch** (fixed panel module with explicit edge remainder) from **equal counts**.\n- Check `BrepFace.OrientationIsReversed` when offsetting or extruding outward panels.\n- Read bundled references with `read_knowledge_skill(slug='facade-panelization', filePath=...)`:\n  - `references/panels-and-perforations.md`\n  - `references/fins-and-infill.md`",
+                    Files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["references/panels-and-perforations.md"] = "## Panels, Trim Clipping & Perforation Gradients\n1. Evaluate real arc-length curves along U (width) and V (height) iso-curves before stepping module intervals.\n2. Clip grid cells against trimmed outer + inner opening loops via `rg.Curve.CreateBooleanIntersection` or `rg.Brep.CreatePlanarBreps` on the local tangent frame.\n3. For porosity gradients, clamp aperture radius/slot width to leave a minimum web margin (>= 2x material thickness or explicit user joint minimum).\n4. Name panels sequentially (`Panel_R{row}_C{col}`) and attach source face GUID via `SetUserString(\"SourceFaceId\", ...)`.",
+                        ["references/fins-and-infill.md"] = "## Bay-Aligned Fins & Sloped Boundaries\n1. Align vertical/cantilevered fins to structural grid planes (`Plane` normal along tangent X) rather than uniform UV chords on twisted faces.\n2. Intersect structural bay planes cleanly with `BrepFace.ToBrep()` using `rg.Intersect.Intersection.BrepPlane`, extending intersections past slab edges before trimming back to clear zone bounds.\n3. Check clear spacing and keep fin extrusion thickness strictly separate from mullion glazing bite."
+                    }
+                },
+                new RhinoKnowledgeEntry
+                {
+                    Id = "mantis-pro-rhino-2d-drawings",
+                    Slug = "rhino-2d-drawings",
+                    Library = MantisProLibraryName,
+                    Applicability = "Rhino 7 / 8 / 9 — Plans, Sections, Elevations, Make2D & Print Layouts",
+                    Title = "Rhino 2D Drawings, Make2D, Sections & Layout Sheets",
+                    Summary = "Generate associative 2D plans, elevations, sections, Make2D hidden-line drawings, and scaled PageViews/Details without mutating 3D source geometry.",
+                    WhenToUse = "When creating Make2D projections, floor plan/section cuts, custom CPlanes, dimensioned layouts, or PDF print sheets in Rhino.",
+                    TriggerPrompt = "Create scaled 2D plan and section drawings with Make2D layers and layout titleblocks",
+                    Ops = new List<string> { "inspect_rhino_scene", "run_rhino_python", "read_knowledge_skill", "capture_rhino_viewport" },
+                    Steps = new List<string>
+                    {
+                        "Keep 3D model objects untransformed at full real-world scale.",
+                        "Read references/planes-views-linework.md for section planes/Make2D or references/layouts-dimensions-print.md for DetailViews, annotations, and PDF export.",
+                        "Organize output onto explicit Visible/Hidden/SectionCut layers and verify framing visually."
+                    },
+                    Tags = new List<string> { "drawing", "drawings", "make2d", "section", "elevation", "plan", "layout", "cplane", "dimension", "pdf", "detail", "sheet" },
+                    MarkdownContent = "## Rhino 2D Drawings & Layouts\n- Never scale or rotate the 3D source model to fit a sheet — scale belongs strictly on `DetailViewObject.DetailGeometry.SetScale(...)` inside a `RhinoPageView`.\n- Keep 4 contracts separate: **Source Model** (world 1:1), **Drawing Plane** (orthonormal frame), **CPlane** (construction aid only), and **Camera/Clipping View**.\n- Read bundled references with `read_knowledge_skill(slug='rhino-2d-drawings', filePath=...)`:\n  - `references/planes-views-linework.md`\n  - `references/layouts-dimensions-print.md`",
+                    Files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["references/planes-views-linework.md"] = "## Drawing Planes, Clipping Sections & Make2D\n1. Define an explicit right-handed drawing plane (Origin, X=right, Y=up, Z=X x Y) for oblique facades or sections.\n2. Run `rg.HiddenLineDrawing.Compute(...)` with explicit `ViewportInfo` (Parallel projection looking down -Z of drawing plane) rather than mutating the interactive Perspective viewport.\n3. Route curves to dedicated sublayers (`Drawings::Plan::Cut`, `Drawings::Plan::Visible`, `Drawings::Plan::Hidden`) with distinct lineweights.",
+                        ["references/layouts-dimensions-print.md"] = "## Layout Sheets, Detail Scales & Print Prep\n1. Create sheets via `doc.Views.AddPageView(name, widthMm, heightMm)` using active `PageUnitSystem`.\n2. Add detail viewports (`page.AddDetailView(...)`) in Model vs Paper scale (e.g., 1:100 or 1/4\"=1'-0\") and lock details after framing.\n3. Place dimensions in paper space when annotating layout sheets cleanly, or filter Model-space annotation styles so text height matches plotted scale."
+                    }
+                },
+                new RhinoKnowledgeEntry
+                {
+                    Id = "mantis-pro-cnc-cut-parts",
+                    Slug = "cnc-cut-parts",
+                    Library = MantisProLibraryName,
+                    Applicability = "Rhino 7 / 8 / 9 — CNC Routing, Laser/Waterjet Cutting & Developable Unrolls",
+                    Title = "CNC & Laser Cut-Part Preparation, Unrolling & Nesting",
+                    Summary = "Unroll developable panels or orient planar plates to World XY with separated Cut/Engrave layers, part labels, kerf vs clearance tracking, and sheet layout checks.",
+                    WhenToUse = "When flattening/unrolling 3D panels or ribs for CNC routing, laser cutting, plasma/waterjet fabrication, or nested cut sheets.",
+                    TriggerPrompt = "Unroll and prepare flat cut parts for CNC laser cutting with separated cut and engrave labels",
+                    Ops = new List<string> { "inspect_rhino_selection", "run_rhino_python", "read_knowledge_skill", "capture_rhino_viewport" },
+                    Steps = new List<string>
+                    {
+                        "Classify each source part as planar, developable/unrollable (Gaussian curvature ~ 0), or doubly-curved before flattening.",
+                        "Read references/flat-patterns-labels.md and references/cnc-fit-release.md via read_knowledge_skill.",
+                        "Separate outer Cut contours, inner Cutouts, and single-stroke Engrave labels onto explicit fabrication layers without altering 3D source assemblies."
+                    },
+                    Tags = new List<string> { "cnc", "laser", "fabrication", "unroll", "nesting", "kerf", "cut", "engrave", "flat", "pattern", "dogbone", "sheet" },
+                    MarkdownContent = "## CNC & Laser Cut-Part Preparation\n- Separate **model tolerance** (`doc.ModelAbsoluteTolerance`), **assembly fit clearance**, and **cutter/kerf compensation** — never silently mix or invent missing machining parameters.\n- Refuse unrolling doubly-curved faces (`rg.Unroller` distortion above tolerance) as rigid sheet metal without flagging them explicitly.\n- Read bundled references with `read_knowledge_skill(slug='cnc-cut-parts', filePath=...)`:\n  - `references/flat-patterns-labels.md`\n  - `references/cnc-fit-release.md`",
+                    Files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["references/flat-patterns-labels.md"] = "## Planar Transforms, Developable Unrolling & Part Labels\n1. For planar Breps, orient via `Transform.PlaneToPlane(localPlane, Plane.WorldXY)` so Z=0.\n2. For single-curved developables, use `rg.Unroller(brep)` with following curves/dots; verify area drift (`|area_flat - area_3d| / area_3d < 0.005`).\n3. Verify engraving text fits inside the flat part's safe interior margin (away from kerf edge by >= 3 mm) and keep source GUID + PartTag in `UserStrings`.",
+                        ["references/cnc-fit-release.md"] = "## CNC Fit Relief, Corner Check & Release Checklist\n1. Join segmented outer profiles into single closed PolyCurves (`Curve.JoinCurves`) and check `IsClosed && IsPlanar`.\n2. Check internal slot corners against user-supplied cutter diameter (warn where sharp internal corners need dogbone/T-bone relief).\n3. Arrange parts onto declared stock sheet rectangles (`Fab::Sheet_01::Cut_Outer`, `Fab::Sheet_01::Cut_Inner`, `Fab::Sheet_01::Engrave_Labels`) with explicit inter-part web spacing."
+                    }
+                },
+                new RhinoKnowledgeEntry
+                {
+                    Id = "mantis-pro-rhino-inside-revit",
+                    Slug = "rhino-inside-revit",
+                    Library = MantisProLibraryName,
+                    Applicability = "Rhino.Inside.Revit + Grasshopper 1 (GH1)",
+                    Title = "Rhino.Inside.Revit (GH1) Workflow, Units & Element Tracking",
+                    Summary = "Operate safely inside Rhino.Inside.Revit using native GH1 RiR components, explicit host verification, decimal-feet awareness, and non-destructive element tracking.",
+                    WhenToUse = "When building or debugging Rhino.Inside.Revit (RiR) definitions or syncing Rhino/Grasshopper geometry and parameters into an open Revit model.",
+                    TriggerPrompt = "Work safely with Revit elements and parameters from Grasshopper hosted in Rhino.Inside.Revit",
+                    Ops = new List<string> { "inspect_rhino_scene", "inspect_bim_sync_state", "navigate_grasshopper_canvas", "read_knowledge_skill" },
+                    Steps = new List<string>
+                    {
+                        "Confirm host is Rhino.Inside.Revit and use GH1 (GH2 preview does not establish RiR support).",
+                        "Read references/rir-elements-and-tracking.md and references/rir-transactions-and-units.md before mutating Revit elements.",
+                        "Verify levels/categories read-only first, then execute tracked creation or hand off native Revit API edits via Archie when needed."
+                    },
+                    Tags = new List<string> { "rhino.inside", "rir", "revit", "tracking", "directshape", "levels", "categories", "gh1", "transaction", "worksharing" },
+                    MarkdownContent = "## Rhino.Inside.Revit (GH1) Playbook\n- Always verify Rhino is hosted inside the intended Revit project (`host` contains `Revit` / `Rhino.Inside`) and keep RiR workflows in **GH1**.\n- Start with a read-only discovery step (active document, Levels, Categories) before running any Revit-writing components.\n- Read bundled references with `read_knowledge_skill(slug='rhino-inside-revit', filePath=...)`:\n  - `references/rir-elements-and-tracking.md`\n  - `references/rir-transactions-and-units.md`",
+                    Files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["references/rir-elements-and-tracking.md"] = "## Native RiR Discovery & Element Tracking\n1. Query Revit elements read-only via RiR Category Filter -> Query Elements / Element Parameter before modifying anything.\n2. Preserve RiR **Tracking Mode** (`Replace` vs `Append` vs `Disabled`) intentionally so canvas recomputations do not duplicate Revit elements or destroy downstream tags.\n3. Never try to edit elements from linked Revit models directly (`RevitLinkInstance` is read-only).",
+                        ["references/rir-transactions-and-units.md"] = "## Units, Geometry Tolerance & Transaction Safety\n1. Rhino coordinates follow `RhinoDoc.ModelUnitSystem`, while Revit internal API values are always decimal feet (RiR native components auto-convert when using GH1 `RhinoInside.Revit.GH` components, but raw Python scripts must multiply/divide via `UnitUtils.ConvertToInternalUnits`).\n2. Keep Rhino solids clean: >= 1 mm minimum edge length, closed manifold Breps, outward normals.\n3. If a transaction or worksharing checkout error occurs, stop and inspect checked-out owner before retrying."
+                    }
+                },
+                new RhinoKnowledgeEntry
+                {
+                    Id = "mantis-pro-grasshopper-authoring",
+                    Slug = "grasshopper-authoring",
+                    Library = MantisProLibraryName,
+                    Applicability = "Grasshopper 1 & Grasshopper 2 (Rhino 7 / 8 / 9)",
+                    Title = "Grasshopper Authoring, Data Trees, GH1/GH2 & Canvas Hygiene",
+                    Summary = "Guide clean Grasshopper graph construction, Data Tree matching, Python geometry input type hints, GH1 vs GH2 differences, and post-solve canvas cleanup & visual capture.",
+                    WhenToUse = "When authoring Grasshopper graphs, debugging Python/C# script inputs, resolving Data Tree mismatches, organizing GH zones/doors, or handling GH2 definitions.",
+                    TriggerPrompt = "Author clean Grasshopper definition with proper data trees, Python type hints, zone organization, and canvas capture",
+                    Ops = new List<string> { "organize_grasshopper_canvas", "navigate_grasshopper_canvas", "capture_grasshopper_canvas", "read_knowledge_skill" },
+                    Steps = new List<string>
+                    {
+                        "Inspect active GH groups/doors first with navigate_grasshopper_canvas(action='inspect').",
+                        "Load bundled references via read_knowledge_skill(slug='grasshopper-authoring', filePath=...) when dealing with complex trees, Python inputs, or GH2.",
+                        "After solving, organize into clean stage groups/doors and verify visually with capture_grasshopper_canvas."
+                    },
+                    Tags = new List<string> { "grasshopper", "gh1", "gh2", "canvas", "datatree", "python", "typehint", "groups", "doors", "zones", "organize" },
+                    MarkdownContent = "## Grasshopper Authoring & Canvas Hygiene\n- Sequence changes cleanly: **Inspect canvas map → Apply / Author → Solve & read runtime messages → Organize groups/doors → Capture canvas/viewport**.\n- Read bundled references with `read_knowledge_skill(slug='grasshopper-authoring', filePath=...)`:\n  - `references/canvas-and-data-trees.md`\n  - `references/gh1-vs-gh2-and-python-inputs.md`\n  - `references/verification-and-cleanup.md`",
+                    Files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["references/canvas-and-data-trees.md"] = "## Canvas Topology & Data Tree Rules\n- Keep clear left-to-right stage columns: `01 Inputs` -> `02 Reference/Planes` -> `03 Core Geometry` -> `04 Fabrication/Analysis` -> `05 Bake/Outputs`.\n- Use `Data` forwarding parameters as named Entry/Exit stage doors rather than dragging long diagonal spaghetti wires across groups.\n- When pairwise matching two trees, match branch counts and depths via Simplify / Graft / Shift Paths rather than relying on accidental longest-list repetition.",
+                        ["references/gh1-vs-gh2-and-python-inputs.md"] = "## GH1 vs GH2 & Python Geometry Input Hints\n- In GH1 Python scripts (`GhPython` or Rhino 8 Script Editor), set explicit **Type Hints** (`Curve`, `Brep`, `Surface`, `Point3d`, `Vector3d`) and **Item / List / Tree Access** on inputs so raw `Guid`s do not fail geometry methods like `.PointAtStart` or `.IsSolid`.\n- Guard empty/null branches cleanly (`if not x or not getattr(x, 'IsValid', True): return None`).\n- Grasshopper 2 (`.ghz`) uses separate assemblies/APIs and does NOT host Rhino.Inside.Revit yet; verify host version before opening `.ghz`.",
+                        ["references/verification-and-cleanup.md"] = "## Post-Solve Verification & Canvas Capture\n- Never claim a Grasshopper definition solved cleanly without reading post-solve component `RuntimeMessages` (Warnings/Errors) and output counts.\n- Call `capture_grasshopper_canvas` to visually confirm legible spacing, readable group headers, zero overlapping nodes, and clean corridor wires."
+                    }
+                },
+                new RhinoKnowledgeEntry
+                {
+                    Id = "mantis-pro-image-to-rhino",
+                    Slug = "image-to-rhino",
+                    Library = MantisProLibraryName,
+                    Applicability = "Rhino 7 / 8 / 9 — Reference Image to Editable 3D Blockout",
+                    Title = "Image-to-Rhino Editable Blockout Spec & Visual Iteration",
+                    Summary = "Reconstruct an isolated hard-surface object from a reference image into editable Rhino primitives (box, cylinder, sphere, cone, pipe) via a validated JSON blockout spec and visual viewport checks.",
+                    WhenToUse = "When the user attaches a reference photo/sketch and asks to model, block out, or reconstruct that object in Rhino as editable primitives.",
+                    TriggerPrompt = "Build an editable 3D Rhino blockout model from the attached reference image",
+                    Ops = new List<string> { "build_from_image_spec", "capture_rhino_viewport", "read_knowledge_skill", "ask_user_options" },
+                    Steps = new List<string>
+                    {
+                        "Inspect the attached reference image; if no image is provided, ask the user to attach one or use ask_user_options.",
+                        "State clearly whether dimensions are proportional proxy (e.g. normalized max extent ~10 units) or user-dimensioned.",
+                        "Call read_knowledge_skill(slug='image-to-rhino', filePath='references/blockout-spec-schema.md') and construct components via build_from_image_spec.",
+                        "Capture framed_objects + current viewport renders (max 2 refinement loops) to verify silhouette, proportions, and alignment."
+                    },
+                    Tags = new List<string> { "image", "photo", "picture", "reference", "sketch", "blockout", "reconstruct", "primitive", "proxy", "product" },
+                    MarkdownContent = "## Image-to-Rhino Editable Blockout Workflow\n- Supports one isolated hard-surface subject decomposed into `box`, `cylinder`, `sphere`, `cone`, and `pipe` primitives using **absolute transforms** (`parent` is metadata only).\n- Never fabricate manufacturing tolerances from a photograph; state proportional proxy vs user-given overall dimensions clearly.\n- Limit visual refinement iterations to **2 passes** using `capture_rhino_viewport(mode='framed_objects')`.\n- Read `references/blockout-spec-schema.md` via `read_knowledge_skill(slug='image-to-rhino', filePath='references/blockout-spec-schema.md')` before calling `build_from_image_spec`.",
+                    Files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["references/blockout-spec-schema.md"] = "## ImageBlockoutSpec JSON Schema\nPass this JSON to `build_from_image_spec(specJson=...)`:\n```json\n{\n  \"name\": \"TableLamp\",\n  \"units\": \"Meters\",\n  \"dimensionMode\": \"proportional_proxy\",\n  \"targetMaxDimension\": 1.0,\n  \"components\": [\n    { \"id\": \"base\", \"kind\": \"cylinder\", \"origin\": [0,0,0], \"radius\": 0.14, \"height\": 0.03, \"layer\": \"Base\", \"color\": [60,65,75] },\n    { \"id\": \"stem\", \"kind\": \"pipe\", \"parent\": \"base\", \"radius\": 0.015, \"points\": [[0,0,0.03],[0,0,0.45],[0.18,0,0.52]], \"layer\": \"Frame\" },\n    { \"id\": \"shade\", \"kind\": \"cone\", \"parent\": \"stem\", \"origin\": [0.18,0,0.52], \"normal\": [0,0,-1], \"radius\": 0.16, \"height\": 0.18, \"layer\": \"Shade\" }\n  ]\n}\n```\nRules:\n- `kind`: `box` (`size:[w,d,h]`), `cylinder`/`cone` (`origin`, `radius`, `height`, optional `normal`), `sphere` (`center`, `radius`), `pipe` (`points:[[x,y,z],...]`, `radius`, optional `radius2`).\n- Every component uses world coordinates (`parent` tags `ImageSpec_Parent` UserText only)."
+                    }
                 }
             };
         }

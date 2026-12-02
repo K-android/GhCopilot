@@ -26,7 +26,7 @@ namespace GhCopilot.Gh.Host
     /// Exposes live Grasshopper host state, preview actions, index management, recipes,
     /// multi-provider BYOK generation, and canvas awareness.
     /// </summary>
-    public sealed partial class GrasshopperHostBridge : IGrasshopperHostBridge, IGrasshopperFileBridge, IGrasshopperBakeBridge, IGrasshopperCanvasOrganizerBridge, IGrasshopperNavigatorBridge, IChatHostBridge, IHeadlessChatBridge
+    public sealed partial class GrasshopperHostBridge : IGrasshopperHostBridge, IGrasshopperFileBridge, IGrasshopperBakeBridge, IGrasshopperCanvasOrganizerBridge, IGrasshopperNavigatorBridge, IGrasshopperCanvasCaptureBridge, IChatHostBridge, IHeadlessChatBridge
     {
         private readonly object _previewLock = new object();
         private readonly object _indexLock = new object();
@@ -1323,6 +1323,141 @@ namespace GhCopilot.Gh.Host
 
             status = localStatus;
             return ok;
+        }
+
+        public GhCanvasCaptureResult CaptureGrasshopperCanvas(
+            string scope = "extents",
+            IReadOnlyList<string>? nodeGuids = null,
+            int maxWidth = 1024)
+        {
+            var result = new GhCanvasCaptureResult
+            {
+                Scope = string.IsNullOrWhiteSpace(scope) ? "extents" : scope.Trim().ToLowerInvariant()
+            };
+
+            string uiErr = string.Empty;
+            UiThread.InvokeOnUi(() =>
+            {
+                try
+                {
+                    var canvas = Instances.ActiveCanvas;
+                    GH_Document? doc = canvas?.Document;
+                    if (canvas == null || canvas.Viewport == null || doc == null)
+                    {
+                        result.Ok = false;
+                        result.Error = "No active Grasshopper document/canvas is open.";
+                        return;
+                    }
+
+                    result.DocumentName = !string.IsNullOrWhiteSpace(doc.DisplayName)
+                        ? doc.DisplayName
+                        : Path.GetFileName(doc.FilePath ?? string.Empty);
+
+                    string scopeNorm = result.Scope;
+                    var targetBounds = System.Drawing.RectangleF.Empty;
+                    if (scopeNorm == "selected")
+                    {
+                        foreach (IGH_DocumentObject obj in doc.Objects)
+                        {
+                            if (obj?.Attributes != null && obj.Attributes.Selected)
+                            {
+                                var b = obj.Attributes.Bounds;
+                                targetBounds = targetBounds.IsEmpty ? b : System.Drawing.RectangleF.Union(targetBounds, b);
+                            }
+                        }
+                    }
+                    else if (scopeNorm == "nodes" && nodeGuids != null && nodeGuids.Count > 0)
+                    {
+                        var wanted = new HashSet<string>(nodeGuids.Where(g => !string.IsNullOrWhiteSpace(g)).Select(g => g.Trim()), StringComparer.OrdinalIgnoreCase);
+                        foreach (IGH_DocumentObject obj in doc.Objects)
+                        {
+                            if (obj?.Attributes != null && wanted.Contains(obj.InstanceGuid.ToString("D")))
+                            {
+                                var b = obj.Attributes.Bounds;
+                                targetBounds = targetBounds.IsEmpty ? b : System.Drawing.RectangleF.Union(targetBounds, b);
+                            }
+                        }
+                    }
+                    else if (scopeNorm == "viewport")
+                    {
+                        targetBounds = canvas.Viewport.VisibleRegion;
+                    }
+                    else
+                    {
+                        targetBounds = doc.BoundingBox(false);
+                    }
+
+                    var prevMid = canvas.Viewport.MidPoint;
+                    float prevZoom = canvas.Viewport.Zoom;
+                    bool adjustedViewport = false;
+                    try
+                    {
+                        int cw = Math.Max(320, canvas.ClientSize.Width > 0 ? canvas.ClientSize.Width : 1024);
+                        int ch = Math.Max(220, canvas.ClientSize.Height > 0 ? canvas.ClientSize.Height : 640);
+
+                        if (scopeNorm != "viewport" && !targetBounds.IsEmpty)
+                        {
+                            var padded = System.Drawing.RectangleF.Inflate(targetBounds, 50f, 50f);
+                            float zx = padded.Width > 1f ? cw / padded.Width : 1.0f;
+                            float zy = padded.Height > 1f ? ch / padded.Height : 1.0f;
+                            float fitZoom = Math.Max(0.15f, Math.Min(1.5f, Math.Min(zx, zy)));
+                            canvas.Viewport.Zoom = fitZoom;
+                            canvas.Viewport.MidPoint = new System.Drawing.PointF(
+                                padded.X + padded.Width * 0.5f,
+                                padded.Y + padded.Height * 0.5f);
+                            canvas.Refresh();
+                            adjustedViewport = true;
+                        }
+
+                        using var rawBmp = new System.Drawing.Bitmap(cw, ch);
+                        canvas.DrawToBitmap(rawBmp, new System.Drawing.Rectangle(0, 0, cw, ch));
+
+                        int cappedW = Math.Max(320, Math.Min(1600, maxWidth <= 0 ? 1024 : maxWidth));
+                        double scale = cw > cappedW ? (double)cappedW / cw : 1.0;
+                        int outW = Math.Max(160, (int)Math.Round(cw * scale));
+                        int outH = Math.Max(120, (int)Math.Round(ch * scale));
+
+                        using var finalBmp = new System.Drawing.Bitmap(outW, outH);
+                        using (var g = System.Drawing.Graphics.FromImage(finalBmp))
+                        {
+                            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                            g.DrawImage(rawBmp, 0, 0, outW, outH);
+                        }
+
+                        using var ms = new MemoryStream();
+                        finalBmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                        result.Base64Png = Convert.ToBase64String(ms.ToArray());
+                        result.Width = outW;
+                        result.Height = outH;
+                        result.Ok = !string.IsNullOrEmpty(result.Base64Png);
+                        result.Summary = $"Captured Grasshopper canvas ({scopeNorm}, {outW}x{outH}px) for '{result.DocumentName}'.";
+                    }
+                    finally
+                    {
+                        if (adjustedViewport)
+                        {
+                            try
+                            {
+                                canvas.Viewport.Zoom = prevZoom;
+                                canvas.Viewport.MidPoint = prevMid;
+                                canvas.Refresh();
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    uiErr = ex.Message;
+                }
+            });
+
+            if (!string.IsNullOrEmpty(uiErr))
+            {
+                result.Ok = false;
+                result.Error = uiErr;
+            }
+            return result;
         }
     }
 }

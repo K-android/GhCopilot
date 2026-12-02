@@ -119,11 +119,32 @@ namespace GhCopilot.Core.Host
         public List<GhCanvasSearchMatch> Matches { get; set; } = new List<GhCanvasSearchMatch>();
     }
 
+    public sealed class GhCanvasCaptureResult
+    {
+        public bool Ok { get; set; }
+        public string Base64Png { get; set; } = string.Empty;
+        public int Width { get; set; }
+        public int Height { get; set; }
+        public string DocumentName { get; set; } = string.Empty;
+        public string Scope { get; set; } = "extents";
+        public string Summary { get; set; } = string.Empty;
+        public string SavedPath { get; set; } = string.Empty;
+        public string Error { get; set; } = string.Empty;
+    }
+
     public interface IGrasshopperNavigatorBridge
     {
         GhSolveDiagnosticsReport DiagnoseCanvasSolve();
         GhCanvasMapResult InspectCanvasNavigation(string? searchQuery = null);
         bool FocusCanvasObject(string instanceGuid, out string status, bool selectObject = true, float? zoom = null);
+    }
+
+    public interface IGrasshopperCanvasCaptureBridge
+    {
+        GhCanvasCaptureResult CaptureGrasshopperCanvas(
+            string scope = "extents",
+            IReadOnlyList<string>? nodeGuids = null,
+            int maxWidth = 1024);
     }
 
     public interface IGrasshopperCanvasOrganizerBridge

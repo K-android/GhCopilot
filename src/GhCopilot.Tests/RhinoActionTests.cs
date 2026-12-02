@@ -857,6 +857,26 @@ namespace GhCopilot.Tests
             Assert.Contains("RhinoActionPlan", hint);
         }
 
+        [Fact]
+        public void ResolveEffectiveMode_RoutesGhCanvasCaptureAndImageToRhinoPromptsToRhinoDirectEvenWhenGhOpen()
+        {
+            Assert.Equal(
+                CopilotWorkMode.RhinoDirect,
+                RhinoPromptBuilder.ResolveEffectiveMode(
+                    CopilotWorkMode.Auto,
+                    "capture a screenshot of the grasshopper canvas",
+                    isGrasshopperOpen: true,
+                    useRhinoSelection: false));
+
+            Assert.Equal(
+                CopilotWorkMode.RhinoDirect,
+                RhinoPromptBuilder.ResolveEffectiveMode(
+                    CopilotWorkMode.Auto,
+                    "build a 3d blockout model from this attached image",
+                    isGrasshopperOpen: true,
+                    useRhinoSelection: false));
+        }
+
         private sealed class StubHttpHandler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;

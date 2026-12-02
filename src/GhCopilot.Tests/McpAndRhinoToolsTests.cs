@@ -107,7 +107,7 @@ namespace GhCopilot.Tests
         public void RhinoToolSchemaFactory_BuildsGeminiSafeSchemas_AndParsesOps()
         {
             List<LlmToolDeclaration> decls = RhinoToolSchemaFactory.BuildToolDeclarations();
-            Assert.Equal(14, decls.Count);
+            Assert.Equal(17, decls.Count);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectRhinoScene);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectRhinoSelection);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolRunRhinoPython);
@@ -116,12 +116,19 @@ namespace GhCopilot.Tests
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolCleanupRhinoModel);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolOrganizeGrasshopperCanvas);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolNavigateGrasshopperCanvas);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolCaptureGrasshopperCanvas);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolCaptureRhinoViewport);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectBimSyncState);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolLookupRhinoApi);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolReadKnowledgeSkill);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolBuildFromImageSpec);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolExecuteRhinoOps);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolFinishWithResponse);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolAskUserOptions);
+
+            LlmToolDeclaration viewportDecl = decls.First(d => d.Name == RhinoToolSchemaFactory.ToolCaptureRhinoViewport);
+            Assert.Contains("\"mode\"", viewportDecl.ParametersSchemaJson);
+            Assert.Contains("\"objectIds\"", viewportDecl.ParametersSchemaJson);
 
             foreach (LlmToolDeclaration decl in decls)
             {
@@ -237,7 +244,8 @@ namespace GhCopilot.Tests
         [Fact]
         public void RhinoKnowledgePack_Contains18CuratedEntries_AndRetrievesRoofWallTrimAndBooleanPitfalls()
         {
-            Assert.Equal(18, RhinoKnowledgePack.All.Count);
+            Assert.Equal(24, RhinoKnowledgePack.All.Count);
+            Assert.Equal(6, RhinoKnowledgePack.All.Count(e => e.Library == RhinoKnowledgePack.MantisProLibraryName));
             var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var slugs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -249,6 +257,20 @@ namespace GhCopilot.Tests
                 Assert.False(string.IsNullOrWhiteSpace(entry.MarkdownContent));
                 Assert.True(ids.Add(entry.Id), $"Duplicate ID: {entry.Id}");
                 Assert.True(slugs.Add(entry.Slug), $"Duplicate Slug: {entry.Slug}");
+            }
+
+            foreach (RhinoKnowledgeEntry pro in RhinoKnowledgePack.All.Where(e => e.Library == RhinoKnowledgePack.MantisProLibraryName))
+            {
+                Assert.NotEmpty(pro.Files);
+                string firstRef = pro.Files.Keys.First();
+                RhinoSkillReadResult readRes = RhinoKnowledgePack.ReadSkillFile(pro.Slug, firstRef);
+                Assert.True(readRes.Ok, readRes.Error);
+                Assert.False(string.IsNullOrWhiteSpace(readRes.Content));
+
+                string query = !string.IsNullOrWhiteSpace(pro.TriggerPrompt) ? pro.TriggerPrompt : pro.Title;
+                List<RhinoKnowledgeEntry> top = RhinoKnowledgePack.RetrieveTopK(query, 3);
+                Assert.NotEmpty(top);
+                Assert.Equal(pro.Id, top[0].Id);
             }
 
             List<RhinoKnowledgeEntry> roofMatches = RhinoKnowledgePack.RetrieveTopK("walls protruding above selected roof trim cut", 3);
@@ -593,6 +615,138 @@ namespace GhCopilot.Tests
             Assert.Equal("offset", restored.Modifiers[0].Type);
             Assert.Equal("Z", restored.Modifiers[0].Axis);
             Assert.False(restored.Modifiers[0].Enabled);
+        }
+
+        [Fact]
+        public void ImageToRhinoSpec_ValidatesAndCompilesAllPrimitives_AndRejectsInvalidSpecs()
+        {
+            string validJson = """
+            {
+              "name": "Desk Lamp",
+              "units": "Meters",
+              "dimensionMode": "proportional_proxy",
+              "targetMaxDimension": 1.0,
+              "components": [
+                { "id": "base", "kind": "cylinder", "origin": [0,0,0], "radius": 0.14, "height": 0.03, "layer": "Base", "color": [50,60,70] },
+                { "id": "stem", "kind": "pipe", "parent": "base", "radius": 0.015, "points": [[0,0,0.03],[0,0,0.45],[0.2,0,0.52]], "layer": "Frame" },
+                { "id": "shade", "kind": "cone", "parent": "stem", "origin": [0.2,0,0.52], "normal": [0,0,-1], "radius": 0.16, "height": 0.18 },
+                { "id": "finial", "kind": "sphere", "parent": "shade", "center": [0.2,0,0.54], "radius": 0.02 },
+                { "id": "plinth", "kind": "box", "origin": [0,0,-0.01], "size": [0.4,0.4,0.02], "rotationDeg": 45 }
+              ]
+            }
+            """;
+
+            ImageBlockoutValidationResult okVal = ImageToRhinoSpecValidator.Validate(validJson);
+            Assert.True(okVal.IsValid, string.Join("; ", okVal.Errors));
+            Assert.NotNull(okVal.Spec);
+
+            RhinoActionPlan compiled = ImageToRhinoSpecCompiler.ToRhinoActionPlan(okVal.Spec!);
+            RhinoActionValidationResult planVal = RhinoActionPlanValidator.Validate(compiled);
+            Assert.True(planVal.IsValid, string.Join("; ", planVal.Errors));
+            Assert.Contains(compiled.Ops, o => o.Op == "create_layer");
+            Assert.Contains(compiled.Ops, o => o.Op == "add_cylinder");
+            Assert.Contains(compiled.Ops, o => o.Op == "pipe");
+            Assert.Contains(compiled.Ops, o => o.Op == "add_cone");
+            Assert.Contains(compiled.Ops, o => o.Op == "add_sphere");
+            Assert.Contains(compiled.Ops, o => o.Op == "add_box");
+            Assert.Contains(compiled.Ops, o => o.Op == "rotate");
+            Assert.Contains(compiled.Ops, o => o.Op == "set_user_text" && o.UserTextKey == "ImageSpec_Id");
+            Assert.Contains(compiled.Ops, o => o.Op == "set_user_text" && o.UserTextKey == "ImageSpec_Parent");
+            Assert.Equal("zoom", compiled.Ops.Last().Op);
+
+            string badJson = """
+            {
+              "name": "Bad",
+              "components": [
+                { "id": "b1", "kind": "torus_unknown", "origin": [0,0,0] },
+                { "id": "p1", "kind": "pipe", "radius": -1, "points": [[0,0,0]] }
+              ]
+            }
+            """;
+            ImageBlockoutValidationResult badVal = ImageToRhinoSpecValidator.Validate(badJson);
+            Assert.False(badVal.IsValid);
+            Assert.True(badVal.Errors.Count >= 2);
+        }
+
+        [Fact]
+        public void RhinoToolSchemaFactory_ReadOnlyLearnTools_ExcludesAllMutatingTools()
+        {
+            List<LlmToolDeclaration> learnTools = RhinoToolSchemaFactory.BuildReadOnlyLearnToolDeclarations();
+            Assert.Equal(10, learnTools.Count);
+
+            var names = new HashSet<string>(learnTools.Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(RhinoToolSchemaFactory.ToolInspectRhinoScene, names);
+            Assert.Contains(RhinoToolSchemaFactory.ToolInspectRhinoSelection, names);
+            Assert.Contains(RhinoToolSchemaFactory.ToolCaptureRhinoViewport, names);
+            Assert.Contains(RhinoToolSchemaFactory.ToolCaptureGrasshopperCanvas, names);
+            Assert.Contains(RhinoToolSchemaFactory.ToolNavigateGrasshopperCanvas, names);
+            Assert.Contains(RhinoToolSchemaFactory.ToolReadKnowledgeSkill, names);
+            Assert.Contains(RhinoToolSchemaFactory.ToolLookupRhinoApi, names);
+
+            Assert.DoesNotContain(RhinoToolSchemaFactory.ToolExecuteRhinoOps, names);
+            Assert.DoesNotContain(RhinoToolSchemaFactory.ToolRunRhinoPython, names);
+            Assert.DoesNotContain(RhinoToolSchemaFactory.ToolSaveLiveScript, names);
+            Assert.DoesNotContain(RhinoToolSchemaFactory.ToolBakeGrasshopperToRhino, names);
+            Assert.DoesNotContain(RhinoToolSchemaFactory.ToolCleanupRhinoModel, names);
+            Assert.DoesNotContain(RhinoToolSchemaFactory.ToolOrganizeGrasshopperCanvas, names);
+            Assert.DoesNotContain(RhinoToolSchemaFactory.ToolBuildFromImageSpec, names);
+        }
+
+        [Fact]
+        public void DocumentWorkspaceStore_IsolatesPerDocumentFolders_AndBlocksPathTraversal()
+        {
+            string tmpRoot = Path.Combine(Path.GetTempPath(), "gh_doc_ws_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpRoot);
+            try
+            {
+                DocumentWorkspaceInfo wsA = DocumentWorkspaceStore.ResolveWorkspace("rhino", "Tower_v1.3dm", @"C:\proj\Tower_v1.3dm", tmpRoot);
+                DocumentWorkspaceInfo wsB = DocumentWorkspaceStore.ResolveWorkspace("rhino", "Bridge_v2.3dm", @"C:\proj\Bridge_v2.3dm", tmpRoot);
+
+                Assert.NotEqual(wsA.WorkspaceId, wsB.WorkspaceId);
+                Assert.True(Directory.Exists(wsA.CapturesDir));
+                Assert.True(Directory.Exists(wsA.ScriptsDir));
+                Assert.True(Directory.Exists(wsA.ImageSpecsDir));
+                Assert.True(Directory.Exists(wsA.MirrorsDir));
+                Assert.True(File.Exists(Path.Combine(wsA.RootDirectory, "workspace.json")));
+
+                string saved = DocumentWorkspaceStore.SaveTextArtifact(wsA, "image-specs", "canopy.json", "{\"name\":\"Canopy\"}");
+                Assert.True(File.Exists(saved));
+
+                Assert.Throws<ArgumentException>(() => DocumentWorkspaceStore.SaveTextArtifact(wsA, "scripts", "..\\evil.txt", "bad"));
+                Assert.Throws<ArgumentException>(() => DocumentWorkspaceStore.SaveTextArtifact(wsA, "unknown_dir", "ok.txt", "bad"));
+            }
+            finally
+            {
+                try { Directory.Delete(tmpRoot, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void UserPreferencesSkillStore_PersistsDeduplicatesRedactsSecrets_AndFormatsPrompt()
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "gh_user_prefs_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            string prefPath = Path.Combine(tmpDir, "SKILL.md");
+            try
+            {
+                Assert.Equal(string.Empty, GhCopilot.Core.Settings.UserPreferencesSkillStore.FormatForPrompt(prefPath));
+
+                GhCopilot.Core.Settings.UserPreferencesSkillStore.AddPreference("Always confirm units in millimeters first", prefPath);
+                GhCopilot.Core.Settings.UserPreferencesSkillStore.AddPreference("Always confirm units in millimeters first", prefPath);
+                GhCopilot.Core.Settings.UserPreferencesSkillStore.AddPreference("Never include sk-testsecretkey1234567890 in notes", prefPath);
+
+                List<string> rules = GhCopilot.Core.Settings.UserPreferencesSkillStore.ListPreferences(prefPath);
+                Assert.Equal(2, rules.Count);
+                Assert.DoesNotContain(rules, r => r.Contains("sk-testsecretkey", StringComparison.Ordinal));
+
+                string formatted = GhCopilot.Core.Settings.UserPreferencesSkillStore.FormatForPrompt(prefPath);
+                Assert.Contains("[USER PREFERENCES", formatted, StringComparison.Ordinal);
+                Assert.Contains("millimeters", formatted, StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
         }
 
         private static void AssertNoEmptyObjectProperties(JsonElement el)

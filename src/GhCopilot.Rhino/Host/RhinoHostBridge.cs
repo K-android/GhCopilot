@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using GhCopilot.Core.Graph;
@@ -243,6 +244,7 @@ namespace GhCopilot.Rhino.Host
                 captureViewportOverride: captureViewport,
                 attachedImageBase64: null,
                 attachedImageMimeType: null,
+                learnMode: false,
                 cancellationToken);
         }
 
@@ -261,6 +263,27 @@ namespace GhCopilot.Rhino.Host
                 captureViewportOverride: captureViewport,
                 attachedImageBase64: imageBase64,
                 attachedImageMimeType: imageMimeType,
+                learnMode: false,
+                cancellationToken);
+        }
+
+        public Task<CopilotGenerationResponse> SendHeadlessChatWithOptionsAsync(
+            string prompt,
+            bool skipPlanFirst,
+            bool captureViewport,
+            string? imageBase64,
+            string? imageMimeType,
+            bool learnMode,
+            CancellationToken cancellationToken = default)
+        {
+            return SendRhinoChatCoreAsync(
+                prompt,
+                explainOnly: false,
+                skipPlanFirstOverride: skipPlanFirst,
+                captureViewportOverride: captureViewport,
+                attachedImageBase64: imageBase64,
+                attachedImageMimeType: imageMimeType,
+                learnMode: learnMode,
                 cancellationToken);
         }
 
@@ -276,6 +299,7 @@ namespace GhCopilot.Rhino.Host
                 captureViewportOverride: null,
                 attachedImageBase64: null,
                 attachedImageMimeType: null,
+                learnMode: false,
                 cancellationToken);
         }
 
@@ -293,6 +317,7 @@ namespace GhCopilot.Rhino.Host
                 captureViewportOverride,
                 attachedImageBase64: null,
                 attachedImageMimeType: null,
+                learnMode: false,
                 cancellationToken);
         }
 
@@ -303,6 +328,7 @@ namespace GhCopilot.Rhino.Host
             bool? captureViewportOverride,
             string? attachedImageBase64,
             string? attachedImageMimeType,
+            bool learnMode,
             CancellationToken cancellationToken)
         {
             string trimmed = (prompt ?? string.Empty).Trim();
@@ -541,10 +567,16 @@ namespace GhCopilot.Rhino.Host
                     captureAfterImage,
                     effectiveImageBase64,
                     effectiveImageMime,
+                    learnMode,
                     cancellationToken).ConfigureAwait(false);
                 if (toolLoopResponse != null)
                 {
                     return toolLoopResponse;
+                }
+
+                if (learnMode)
+                {
+                    return FailureResponse("Read-only /learn mode requires tool calling support on the configured model provider.");
                 }
 
                 JsonElement schema = RhinoActionSchema.Build();
@@ -732,22 +764,42 @@ namespace GhCopilot.Rhino.Host
             bool captureAfterImage,
             string? attachedImageBase64,
             string? attachedImageMimeType,
+            bool learnMode,
             CancellationToken cancellationToken)
         {
-            List<LlmToolDeclaration> nativeTools = RhinoToolSchemaFactory.BuildToolDeclarations();
-            List<LlmToolDeclaration> mcpTools = await _mcpManager
-                .DiscoverToolsAsync(McpServerScope.Rhino, cancellationToken)
-                .ConfigureAwait(false);
+            List<LlmToolDeclaration> nativeTools = learnMode
+                ? RhinoToolSchemaFactory.BuildReadOnlyLearnToolDeclarations()
+                : RhinoToolSchemaFactory.BuildToolDeclarations();
+            List<LlmToolDeclaration> mcpTools = learnMode
+                ? new List<LlmToolDeclaration>()
+                : await _mcpManager
+                    .DiscoverToolsAsync(McpServerScope.Rhino, cancellationToken)
+                    .ConfigureAwait(false);
 
             var allTools = new List<LlmToolDeclaration>(nativeTools.Count + mcpTools.Count);
             allTools.AddRange(nativeTools);
             allTools.AddRange(mcpTools);
 
-            ReportStage(mcpTools.Count > 0
-                ? $"🔍 Loaded {nativeTools.Count} Mantis tool(s) + {mcpTools.Count} Rhino MCP tool(s)..."
-                : $"🔍 Loaded {nativeTools.Count} Mantis tool(s)...");
+            DocumentWorkspaceInfo? docWorkspace = null;
+            try
+            {
+                string docPath = string.Empty;
+                await InvokeOnUiAsync(() =>
+                {
+                    docPath = RhinoDoc.ActiveDoc?.Path ?? string.Empty;
+                    return true;
+                }).ConfigureAwait(false);
+                docWorkspace = DocumentWorkspaceStore.ResolveWorkspace("rhino", beforeSnapshot.DocumentName, docPath);
+            }
+            catch { }
 
-            string systemPrompt = BuildNativeToolLoopSystem(mcpTools.Count > 0);
+            ReportStage(learnMode
+                ? $"📖 Learn Mode (Read-Only): loaded {nativeTools.Count} inspection tool(s)..."
+                : (mcpTools.Count > 0
+                    ? $"🔍 Loaded {nativeTools.Count} Mantis tool(s) + {mcpTools.Count} Rhino MCP tool(s)..."
+                    : $"🔍 Loaded {nativeTools.Count} Mantis tool(s)..."));
+
+            string systemPrompt = BuildNativeToolLoopSystem(mcpTools.Count > 0, learnMode);
             string initialPayload = RhinoPromptBuilder.BuildPayload(Session, beforeSnapshot, effectiveUser, lastCreated);
             if (effectiveUser.IndexOf("[PROVEN RHINO/GH KNOWLEDGE SKILLS", StringComparison.OrdinalIgnoreCase) < 0)
             {
@@ -756,6 +808,15 @@ namespace GhCopilot.Rhino.Host
                 {
                     initialPayload += "\n\n" + RhinoKnowledgePack.FormatForPrompt(matchedKnowledge);
                 }
+            }
+            string userPrefsPrompt = UserPreferencesSkillStore.FormatForPrompt();
+            if (!string.IsNullOrWhiteSpace(userPrefsPrompt))
+            {
+                initialPayload += "\n\n" + userPrefsPrompt;
+            }
+            if (docWorkspace != null)
+            {
+                initialPayload += $"\n[DOCUMENT WORKSPACE]: id={docWorkspace.WorkspaceId} | root={docWorkspace.RootDirectory}";
             }
 
             var messages = new List<LlmToolTurnMessage>
@@ -1307,6 +1368,17 @@ namespace GhCopilot.Rhino.Host
 
                         if (string.Equals(navAction, "focus", StringComparison.OrdinalIgnoreCase))
                         {
+                            if (learnMode)
+                            {
+                                toolResults.Add(new LlmToolResult
+                                {
+                                    CallId = call.Id,
+                                    ToolName = toolName,
+                                    ResultJson = JsonSerializer.Serialize(new { ok = false, error = "Read-only Learn Mode only permits navigate_grasshopper_canvas(action='inspect')." }),
+                                    IsError = true
+                                });
+                                continue;
+                            }
                             GhCanvasMapResult? lookupMap = null;
                             if (string.IsNullOrWhiteSpace(targetGuid) && !string.IsNullOrWhiteSpace(query))
                             {
@@ -1363,6 +1435,9 @@ namespace GhCopilot.Rhino.Host
                     {
                         string? reqView = null;
                         string? reqZoom = null;
+                        string? reqMode = "current";
+                        var reqObjectIds = new List<string>();
+                        bool hideGrid = false;
                         int reqWidth = 768;
                         try
                         {
@@ -1372,20 +1447,47 @@ namespace GhCopilot.Rhino.Host
                                 JsonElement root = argsDoc.RootElement;
                                 if (root.TryGetProperty("viewName", out JsonElement vEl) && vEl.ValueKind == JsonValueKind.String) reqView = vEl.GetString();
                                 if (root.TryGetProperty("zoomTarget", out JsonElement zEl) && zEl.ValueKind == JsonValueKind.String) reqZoom = zEl.GetString();
+                                if (root.TryGetProperty("mode", out JsonElement mEl) && mEl.ValueKind == JsonValueKind.String) reqMode = mEl.GetString();
+                                if (root.TryGetProperty("hideGrid", out JsonElement hEl) && (hEl.ValueKind == JsonValueKind.True || hEl.ValueKind == JsonValueKind.False)) hideGrid = hEl.GetBoolean();
                                 if (root.TryGetProperty("width", out JsonElement wEl) && wEl.TryGetInt32(out int parsedW)) reqWidth = parsedW;
+                                if (root.TryGetProperty("objectIds", out JsonElement idsEl) && idsEl.ValueKind == JsonValueKind.Array)
+                                {
+                                    foreach (JsonElement idItem in idsEl.EnumerateArray())
+                                    {
+                                        if (idItem.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(idItem.GetString()))
+                                            reqObjectIds.Add(idItem.GetString()!);
+                                    }
+                                }
                             }
                         }
                         catch { }
 
-                        ReportStage("👁️ Capturing live Rhino viewport for visual self-verification...");
+                        ReportStage($"👁️ Capturing Rhino viewport ({reqMode ?? "current"}) for visual verification...");
                         (string? imgB64, string vName, string dispMode, string camSum) = await InvokeOnUiAsync(() =>
-                            RhinoViewportInspector.CaptureViewportForVerification(reqView, reqZoom, reqWidth)).ConfigureAwait(false);
+                            RhinoViewportInspector.CaptureViewportForVerification(
+                                reqView,
+                                reqZoom,
+                                reqWidth,
+                                reqMode,
+                                reqObjectIds.Count > 0 ? reqObjectIds : null,
+                                hideGrid)).ConfigureAwait(false);
 
                         bool gotImg = !string.IsNullOrWhiteSpace(imgB64);
+                        string savedCapturePath = string.Empty;
                         if (gotImg)
                         {
                             turnCapturedImageBase64 = imgB64;
-                            turnImageCaption = $"Live Rhino viewport render ({vName}, {dispMode}). Inspect visually to confirm geometry matches the user's intent.";
+                            turnImageCaption = $"Live Rhino viewport render ({vName}, {dispMode}, mode={reqMode ?? "current"}). Inspect visually before finishing.";
+                            if (docWorkspace != null)
+                            {
+                                try
+                                {
+                                    byte[] pngBytes = Convert.FromBase64String(imgB64!);
+                                    string fname = $"rhino-view-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}.png";
+                                    savedCapturePath = DocumentWorkspaceStore.SaveBinaryArtifact(docWorkspace, "captures", fname, pngBytes);
+                                }
+                                catch { }
+                            }
                         }
 
                         toolResults.Add(new LlmToolResult
@@ -1397,10 +1499,86 @@ namespace GhCopilot.Rhino.Host
                                 ok = gotImg,
                                 viewName = vName,
                                 displayMode = dispMode,
+                                mode = reqMode ?? "current",
                                 camera = camSum,
-                                imageAttached = gotImg
+                                imageAttached = gotImg,
+                                savedPath = savedCapturePath
                             }),
                             IsError = !gotImg
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolCaptureGrasshopperCanvas, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string ghScope = "extents";
+                        int ghWidth = 1024;
+                        var nodeGuids = new List<string>();
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                            {
+                                using JsonDocument argsDoc = JsonDocument.Parse(call.ArgumentsJson);
+                                JsonElement root = argsDoc.RootElement;
+                                if (root.TryGetProperty("scope", out JsonElement sEl) && sEl.ValueKind == JsonValueKind.String) ghScope = sEl.GetString() ?? "extents";
+                                if (root.TryGetProperty("width", out JsonElement wEl) && wEl.TryGetInt32(out int pw)) ghWidth = pw;
+                                if (root.TryGetProperty("nodeGuids", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.Array)
+                                {
+                                    foreach (JsonElement item in nEl.EnumerateArray())
+                                    {
+                                        if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                                            nodeGuids.Add(item.GetString()!);
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+
+                        if (!(CopilotHostRegistry.GrasshopperBridge is IGrasshopperCanvasCaptureBridge ghCapBridge))
+                        {
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new { ok = false, error = "Grasshopper canvas capture bridge is unavailable. Open Grasshopper first." }),
+                                IsError = true
+                            });
+                            continue;
+                        }
+
+                        ReportStage($"🖼️ Capturing Grasshopper canvas ({ghScope})...");
+                        GhCanvasCaptureResult capRes = ghCapBridge.CaptureGrasshopperCanvas(ghScope, nodeGuids.Count > 0 ? nodeGuids : null, ghWidth);
+                        if (capRes.Ok && !string.IsNullOrWhiteSpace(capRes.Base64Png))
+                        {
+                            turnCapturedImageBase64 = capRes.Base64Png;
+                            turnImageCaption = capRes.Summary;
+                            if (docWorkspace != null)
+                            {
+                                try
+                                {
+                                    byte[] pngBytes = Convert.FromBase64String(capRes.Base64Png);
+                                    string fname = $"gh-canvas-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}.png";
+                                    capRes.SavedPath = DocumentWorkspaceStore.SaveBinaryArtifact(docWorkspace, "captures", fname, pngBytes);
+                                }
+                                catch { }
+                            }
+                        }
+
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(new
+                            {
+                                ok = capRes.Ok,
+                                documentName = capRes.DocumentName,
+                                scope = capRes.Scope,
+                                width = capRes.Width,
+                                height = capRes.Height,
+                                summary = capRes.Summary,
+                                savedPath = capRes.SavedPath,
+                                error = capRes.Error,
+                                imageAttached = capRes.Ok && !string.IsNullOrWhiteSpace(capRes.Base64Png)
+                            }),
+                            IsError = !capRes.Ok
                         });
                     }
                     else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolInspectBimSyncState, StringComparison.OrdinalIgnoreCase))
@@ -1462,6 +1640,166 @@ namespace GhCopilot.Rhino.Host
                                 signatures = sigs
                             }),
                             IsError = false
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolReadKnowledgeSkill, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string slugOrId = string.Empty;
+                        string? relFile = null;
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                            {
+                                using JsonDocument argsDoc = JsonDocument.Parse(call.ArgumentsJson);
+                                JsonElement root = argsDoc.RootElement;
+                                if (root.TryGetProperty("slugOrId", out JsonElement sEl) && sEl.ValueKind == JsonValueKind.String) slugOrId = sEl.GetString() ?? string.Empty;
+                                else if (root.TryGetProperty("slug", out JsonElement s2El) && s2El.ValueKind == JsonValueKind.String) slugOrId = s2El.GetString() ?? string.Empty;
+                                if (root.TryGetProperty("filePath", out JsonElement fEl) && fEl.ValueKind == JsonValueKind.String) relFile = fEl.GetString();
+                            }
+                        }
+                        catch { }
+
+                        ReportStage($"📖 Reading Knowledge skill '{slugOrId}'...");
+                        if (string.Equals(slugOrId.Trim(), "user-preferences", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string prefsMd = UserPreferencesSkillStore.LoadMarkdown();
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new
+                                {
+                                    ok = true,
+                                    slug = "user-preferences",
+                                    path = "SKILL.md",
+                                    content = string.IsNullOrWhiteSpace(prefsMd)
+                                        ? UserPreferencesSkillStore.BuildDefaultTemplate()
+                                        : prefsMd
+                                }),
+                                IsError = false
+                            });
+                        }
+                        else
+                        {
+                            RhinoSkillReadResult skillRes = RhinoKnowledgePack.ReadSkillFile(slugOrId, relFile);
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(skillRes),
+                                IsError = !skillRes.Ok
+                            });
+                        }
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolBuildFromImageSpec, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (learnMode)
+                        {
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new { ok = false, error = "Read-only Learn Mode blocks build_from_image_spec mutations." }),
+                                IsError = true
+                            });
+                            continue;
+                        }
+
+                        string specJson = string.Empty;
+                        bool saveToWorkspace = true;
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                            {
+                                using JsonDocument argsDoc = JsonDocument.Parse(call.ArgumentsJson);
+                                JsonElement root = argsDoc.RootElement;
+                                if (root.TryGetProperty("specJson", out JsonElement sjEl) && sjEl.ValueKind == JsonValueKind.String) specJson = sjEl.GetString() ?? string.Empty;
+                                if (root.TryGetProperty("saveToWorkspace", out JsonElement swEl) && (swEl.ValueKind == JsonValueKind.True || swEl.ValueKind == JsonValueKind.False)) saveToWorkspace = swEl.GetBoolean();
+                            }
+                        }
+                        catch { }
+
+                        ImageBlockoutValidationResult specVal = ImageToRhinoSpecValidator.Validate(specJson);
+                        if (!specVal.IsValid || specVal.Spec == null)
+                        {
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new
+                                {
+                                    ok = false,
+                                    errors = specVal.Errors,
+                                    warnings = specVal.Warnings
+                                }),
+                                IsError = true
+                            });
+                            continue;
+                        }
+
+                        anyExecutionAttempted = true;
+                        RhinoActionPlan compiledPlan = ImageToRhinoSpecCompiler.ToRhinoActionPlan(specVal.Spec);
+                        string savedSpecPath = string.Empty;
+                        if (saveToWorkspace && docWorkspace != null)
+                        {
+                            try
+                            {
+                                string specSlug = Regex.Replace(specVal.Spec.Name.ToLowerInvariant(), @"[^a-z0-9]+", "-").Trim('-');
+                                if (string.IsNullOrEmpty(specSlug)) specSlug = "blockout";
+                                savedSpecPath = DocumentWorkspaceStore.SaveTextArtifact(docWorkspace, "image-specs", $"{specSlug}.json", specJson);
+                                if (!string.IsNullOrWhiteSpace(savedSpecPath) && !savedFilePaths.Contains(savedSpecPath))
+                                    savedFilePaths.Add(savedSpecPath);
+                            }
+                            catch { }
+                        }
+
+                        ReportStage($"🧱 Building editable 3D blockout '{specVal.Spec.Name}' ({specVal.Spec.Components.Count} parts)...");
+                        (RhinoExecutionResult exec, int invalidCount, int openBreps) = await InvokeOnUiAsync(() =>
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            RhinoDoc doc = RhinoDoc.ActiveDoc ?? throw new InvalidOperationException("Active Rhino document is unavailable.");
+                            RhinoExecutionResult res = _executor.Execute(doc, compiledPlan);
+                            (int inv, int open, _) = MeasureDocGeometryHealth(doc);
+                            return (res, inv, open);
+                        }).ConfigureAwait(false);
+
+                        lastExecResult = exec;
+                        totalCreated += exec.CreatedCount;
+                        totalModified += exec.ModifiedCount;
+                        totalDeleted += exec.DeletedCount;
+                        turnMutatedCount += exec.CreatedCount + exec.ModifiedCount + exec.DeletedCount;
+                        foreach (Guid cid in exec.CreatedIds)
+                        {
+                            string s = cid.ToString();
+                            if (createdObjectIds.Count < 30 && !createdObjectIds.Contains(s)) createdObjectIds.Add(s);
+                        }
+                        if (exec.Warnings.Count > 0) allWarnings.AddRange(exec.Warnings);
+                        if (exec.AppliedNotes.Count > 0) allNotes.AddRange(exec.AppliedNotes);
+
+                        RhinoVerificationReport verification = RhinoVerificationEngine.Verify(
+                            compiledPlan,
+                            exec.CreatedCount,
+                            exec.ModifiedCount,
+                            exec.DeletedCount,
+                            invalidCount,
+                            openBreps,
+                            exec.Warnings);
+
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(new
+                            {
+                                ok = verification.Passed,
+                                created = exec.CreatedCount,
+                                componentCount = specVal.Spec.Components.Count,
+                                dimensionMode = specVal.Spec.DimensionMode,
+                                savedSpecPath,
+                                verification,
+                                warnings = exec.Warnings
+                            }),
+                            IsError = !verification.Passed
                         });
                     }
                     else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolInspectRhinoScene, StringComparison.OrdinalIgnoreCase))
@@ -1790,25 +2128,37 @@ namespace GhCopilot.Rhino.Host
             });
         }
 
-        private static string BuildNativeToolLoopSystem(bool hasExternalMcpTools)
+        private static string BuildNativeToolLoopSystem(bool hasExternalMcpTools, bool learnMode = false)
         {
+            if (learnMode)
+            {
+                return "You are Mantis in READ-ONLY LEARN MODE (tutoring & conceptual explanation for Rhino and Grasshopper).\n" +
+                    "STRICT RULES:\n" +
+                    "- Explain concepts, definitions, Data Trees, scripts, or scene structure clearly without executing any mutations.\n" +
+                    "- You only have read-only inspection, API reflection, knowledge skill reading, and viewport/GH canvas capture tools.\n" +
+                    "- For Grasshopper questions, trace inputs -> operation -> outputs, explain Item/List/Tree access, Graft/Flatten/Simplify, and call 'navigate_grasshopper_canvas(action=\"inspect\")' or 'capture_grasshopper_canvas' when inspecting an open graph.\n" +
+                    "- Never claim an unapplied suggestion or code snippet was tested or executed; label all proposed changes as unapplied.\n" +
+                    "- Finish by calling 'finish_with_response' with a concise explanation.";
+            }
+
             string baseDoc = RhinoPromptBuilder.BuildSystem();
             string mcpHint = hasExternalMcpTools
                 ? "\nYou ALSO have external Rhino-scoped MCP tools (prefixed with 'mcp__') for specialized capabilities; call them whenever helpful."
                 : string.Empty;
 
             return baseDoc + "\n\nNATIVE TOOL CALLING WORKFLOW (GROUND -> PLAN -> EXECUTE -> VISUAL VERIFY):\n" +
-                "1. GROUND FIRST (NEVER GUESS): Whenever the user mentions existing geometry ('this roof', 'these walls', 'selected', 'protruding', 'trim', 'cut', 'fix', 'align', or attaches a screenshot), call 'inspect_rhino_selection' FIRST. It returns exact selected GUIDs, solid/open Brep status, layers, bounding boxes, AND nearby/overlapping objects with spatial relation tags (extends_above_selection_z, extends_outside_selection_xy, intersects_selection_bbox). Use 'inspect_bim_sync_state' whenever checking or stamping Rhino <-> Revit BIM round-trip metadata (BIM_SyncId, BIM_Category, BIM_Level, BIM_GeometryHash). Use 'inspect_rhino_scene' for broader document metadata.\n" +
+                "1. GROUND FIRST (NEVER GUESS): Whenever the user mentions existing geometry ('this roof', 'these walls', 'selected', 'protruding', 'trim', 'cut', 'fix', 'align', or attaches a screenshot), call 'inspect_rhino_selection' FIRST. It returns exact selected GUIDs, solid/open Brep status, layers, bounding boxes, AND nearby/overlapping objects with spatial relation tags (extends_above_selection_z, extends_outside_selection_xy, intersects_selection_bbox). Use 'inspect_bim_sync_state' whenever checking or stamping Rhino <-> Revit BIM round-trip metadata (BIM_SyncId, BIM_Category, BIM_Level, BIM_GeometryHash). Use 'inspect_rhino_scene' for broader document metadata. Call 'read_knowledge_skill(slugOrId, filePath)' whenever a matched skill lists reference markdown guides.\n" +
                 "2. DISAMBIGUATE ONLY WHEN GENUINELY AMBIGUOUS: If the prompt has 2+ materially different geometric interpretations (e.g., trim walls only below a sloped roof surface vs. also clip outside the roof plan footprint, or nothing is selected when the user said 'this selected roof'), call 'ask_user_options' with your measured diagnosis and 2-4 crisp numbered choices (1..N + Other). If the intent is clear from selection + prompt + image, proceed directly without unnecessary back-and-forth.\n" +
                 "3. PICK THE RIGHT EXECUTION TOOL:\n" +
                 "   - Use 'execute_rhino_ops' for clean primitives, simple transforms, layers, naming, colors, viewport operations, AND standalone local file authoring/loading ('export_to_3dm', 'import_3dm', 'save_python_script', 'save_gh_file', 'open_gh_file'). When the user asks to save/export locally without a full path, omit filePath or pass just a filename to save safely into %LOCALAPPDATA%\\BIMCommandCenter\\exports\\.\n" +
+                "   - Use 'build_from_image_spec' for rebuilding isolated hard-surface objects from attached reference images into editable primitives (box/cylinder/sphere/cone/pipe with absolute coordinates) — read 'image-to-rhino' skill references first and limit visual iterations to 2 passes.\n" +
                 "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). Call 'lookup_rhino_api' before writing non-trivial RhinoCommon methods so signatures match the loaded Rhino version. In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), and print concise counts/diagnostics.\n" +
                 "   - Use 'save_live_script' whenever the user asks for a 'Live Script', reusable parametric .3dm assembly/frame with sliders, or edits parameters of an existing Live Script. Inside Live Script code, read values directly from pre-injected PARAMS dict / named parameter variables (never hardcode slider defaults) so sliders regenerate cleanly inside the .3dm.\n" +
                 "   - Use 'bake_grasshopper_to_rhino' to bake Grasshopper geometry into Rhino across 3 scopes ('selected', 'connected', 'document') with optional BIM discipline auto-layering or explicit target layer.\n" +
                 "   - Use 'cleanup_rhino_model' to audit (applyFixes=false) or clean (applyFixes=true) messy models (duplicates, micro-slivers, open Breps, Default-layer routing, empty layers).\n" +
                 "   - Use 'organize_grasshopper_canvas' to tidy & color-group the Grasshopper canvas ('group') or create editable workspace/lock zones ('zone' / 'lock') around selected GH nodes.\n" +
-                "   - Use 'navigate_grasshopper_canvas' to inspect the Canvas Map ('inspect' groups/doors/components) or jump/pan/zoom/focus a GH node, group, or door ('focus').\n" +
-                "4. CLOSED-LOOP TOPOLOGY + VISUAL SELF-VERIFICATION: Inspect returned created/modified/deleted counts, stdout, invalidGeometryCount/openBrepCount, AND the attached post-edit viewport render (or call 'capture_rhino_viewport' from Perspective/Top/Front). Visually confirm that the edit actually solved the problem (e.g. no protruding walls remain, cuts are clean). If anything looks wrong, rolled back, or left invalid/open geometry, diagnose why and fix it autonomously before finishing. Never stop mid-task expecting the user to type 'continue'." +
+                "   - Use 'navigate_grasshopper_canvas' to inspect the Canvas Map ('inspect' groups/doors/components) or jump/pan/zoom/focus a GH node, group, or door ('focus'), and 'capture_grasshopper_canvas' to visually inspect the open GH canvas layout.\n" +
+                "4. CLOSED-LOOP TOPOLOGY + VISUAL SELF-VERIFICATION: Inspect returned created/modified/deleted counts, stdout, invalidGeometryCount/openBrepCount, AND the attached post-edit viewport render (or call 'capture_rhino_viewport' with mode='current' or mode='framed_objects'). Visually confirm that the edit actually solved the problem (e.g. no protruding walls remain, cuts are clean). If anything looks wrong, rolled back, or left invalid/open geometry, diagnose why and fix it autonomously before finishing. Never stop mid-task expecting the user to type 'continue'." +
                 mcpHint + "\n" +
                 "5. FINISH CLEANLY: Once both topology and visual render look right, call 'finish_with_response' with a concise summary of what was inspected, modified, and verified (or 'ask_user_options' if a user decision is needed).";
         }

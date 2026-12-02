@@ -751,7 +751,9 @@ namespace GhCopilot.Rhino.Host
 
             try
             {
-                CopilotWorkMode mode = ResolveRequestedMode(request.Mode, request.Prompt);
+                CopilotWorkMode mode = request.LearnMode
+                    ? CopilotWorkMode.RhinoDirect
+                    : ResolveRequestedMode(request.Mode, request.Prompt);
 
                 if (mode == CopilotWorkMode.RhinoDirect)
                 {
@@ -770,16 +772,19 @@ namespace GhCopilot.Rhino.Host
 
                     var steps = new System.Collections.Generic.List<string>
                     {
-                        "1. Resolved Rhino Direct execution mode"
+                        request.LearnMode
+                            ? "1. Resolved Read-Only /learn Tutoring Mode (zero mutations)"
+                            : "1. Resolved Rhino Direct execution mode"
                     };
 
-                    CopilotGenerationResponse resp = rhinoBridge is RhinoHostBridge directRhinoBridge && !string.IsNullOrWhiteSpace(request.ImageBase64)
-                        ? await directRhinoBridge.SendHeadlessChatWithImageAsync(
+                    CopilotGenerationResponse resp = rhinoBridge is RhinoHostBridge directRhinoBridge
+                        ? await directRhinoBridge.SendHeadlessChatWithOptionsAsync(
                             request.Prompt,
                             request.SkipPlanFirst,
                             request.CaptureViewport,
                             request.ImageBase64,
                             request.ImageMimeType,
+                            request.LearnMode,
                             timeoutCts.Token).ConfigureAwait(false)
                         : rhinoBridge is IHeadlessChatBridge headlessRhino
                             ? await headlessRhino.SendHeadlessChatAsync(
@@ -797,7 +802,7 @@ namespace GhCopilot.Rhino.Host
                         : $"2. Initial pass reported issues: {resp.StatusLine}");
 
                     // Phase 1 Verify & Self-Repair Loop: if execution failed or returned validator errors in auto mode, attempt 1 targeted repair
-                    if (!resp.IsSuccess && request.SkipPlanFirst && rhinoBridge is IHeadlessChatBridge repairRhino && !timeoutCts.IsCancellationRequested)
+                    if (!request.LearnMode && !resp.IsSuccess && request.SkipPlanFirst && rhinoBridge is IHeadlessChatBridge repairRhino && !timeoutCts.IsCancellationRequested)
                     {
                         string diag = string.Join("; ", resp.ValidatorWarnings.Count > 0 ? resp.ValidatorWarnings : new[] { resp.StatusLine ?? "Execution error" });
                         string repairPrompt = $"{request.Prompt}\n\n[AUTO-REPAIR DIAGNOSTIC FROM PREVIOUS ATTEMPT]: {diag}. Please correct the RhinoActionPlan using valid geometry/selectors and retry.";

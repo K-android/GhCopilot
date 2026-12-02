@@ -31,6 +31,9 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("imageMimeType")]
         public string? ImageMimeType { get; set; }
+
+        [JsonPropertyName("learnMode")]
+        public bool LearnMode { get; set; }
     }
 
     public sealed class HeadlessPromptResponse

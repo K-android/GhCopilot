@@ -170,7 +170,10 @@ namespace GhCopilot.Gh.Canvas
         public static (string? Base64Png, string ViewName, string DisplayMode, string CameraSummary) CaptureViewportForVerification(
             string? requestedViewName = null,
             string? zoomTarget = null,
-            int maxWidth = 768)
+            int maxWidth = 768,
+            string? mode = "current",
+            IReadOnlyList<string>? objectIds = null,
+            bool hideGrid = false)
         {
             try
             {
@@ -187,30 +190,112 @@ namespace GhCopilot.Gh.Canvas
 
                 if (targetView == null) return (null, string.Empty, string.Empty, "No active viewport");
 
-                string zoomNorm = (zoomTarget ?? string.Empty).Trim().ToLowerInvariant();
-                if (zoomNorm == "extents")
-                {
-                    targetView.ActiveViewport.ZoomExtents();
-                    targetView.Redraw();
-                }
-                else if (zoomNorm == "selected")
-                {
-                    targetView.ActiveViewport.ZoomExtentsSelected();
-                    targetView.Redraw();
-                }
-
-                int cappedW = Math.Max(320, Math.Min(1280, maxWidth <= 0 ? 768 : maxWidth));
-                int cappedH = (int)Math.Round(cappedW * 0.66);
-
-                string? b64 = TryCaptureViewPngBase64(targetView, cappedW, cappedH);
                 RhinoViewport vp = targetView.ActiveViewport;
-                string vName = vp?.Name ?? "Viewport";
-                string mode = vp?.DisplayMode?.EnglishName ?? vp?.DisplayMode?.LocalName ?? "Default";
-                string cam = vp != null
-                    ? $"Camera={FormatPoint(vp.CameraLocation)}, Target={FormatPoint(vp.CameraTarget)}"
-                    : string.Empty;
+                string modeNorm = (mode ?? "current").Trim().ToLowerInvariant();
+                bool restoreCamera = modeNorm == "framed_objects";
+                Point3d savedCamLoc = vp.CameraLocation;
+                Point3d savedCamTarget = vp.CameraTarget;
+                Vector3d savedCamUp = vp.CameraUp;
+                List<Guid>? savedSelectedIds = null;
 
-                return (b64, vName, mode, cam);
+                try
+                {
+                    if (restoreCamera)
+                    {
+                        var targetBox = BoundingBox.Empty;
+                        if (objectIds != null && objectIds.Count > 0)
+                        {
+                            foreach (string rawId in objectIds)
+                            {
+                                if (Guid.TryParse((rawId ?? string.Empty).Trim(), out Guid gid))
+                                {
+                                    RhinoObject? obj = doc.Objects.FindId(gid);
+                                    if (obj?.Geometry != null)
+                                    {
+                                        targetBox.Union(obj.Geometry.GetBoundingBox(true));
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!targetBox.IsValid)
+                        {
+                            foreach (RhinoObject sel in doc.Objects.GetSelectedObjects(includeLights: false, includeGrips: false))
+                            {
+                                if (sel?.Geometry != null)
+                                {
+                                    targetBox.Union(sel.Geometry.GetBoundingBox(true));
+                                }
+                            }
+                        }
+
+                        // Temporarily clear selection highlights so framed capture inspects true colors/edges cleanly
+                        savedSelectedIds = doc.Objects.GetSelectedObjects(includeLights: false, includeGrips: false)
+                            .Select(o => o.Id)
+                            .ToList();
+                        if (savedSelectedIds.Count > 0)
+                        {
+                            doc.Objects.UnselectAll();
+                        }
+
+                        if (targetBox.IsValid)
+                        {
+                            vp.ZoomBoundingBox(targetBox);
+                        }
+                        else
+                        {
+                            vp.ZoomExtents();
+                        }
+                        targetView.Redraw();
+                    }
+                    else
+                    {
+                        string zoomNorm = (zoomTarget ?? string.Empty).Trim().ToLowerInvariant();
+                        if (zoomNorm == "extents")
+                        {
+                            vp.ZoomExtents();
+                            targetView.Redraw();
+                        }
+                        else if (zoomNorm == "selected")
+                        {
+                            vp.ZoomExtentsSelected();
+                            targetView.Redraw();
+                        }
+                    }
+
+                    int cappedW = Math.Max(320, Math.Min(1280, maxWidth <= 0 ? 768 : maxWidth));
+                    int cappedH = (int)Math.Round(cappedW * 0.66);
+
+                    string? b64 = TryCaptureViewPngBase64(targetView, cappedW, cappedH, showGridAndAxes: !hideGrid);
+                    string vName = vp?.Name ?? "Viewport";
+                    string dispMode = vp?.DisplayMode?.EnglishName ?? vp?.DisplayMode?.LocalName ?? "Default";
+                    string cam = vp != null
+                        ? $"Camera={FormatPoint(vp.CameraLocation)}, Target={FormatPoint(vp.CameraTarget)}, Mode={modeNorm}"
+                        : string.Empty;
+
+                    return (b64, vName, dispMode, cam);
+                }
+                finally
+                {
+                    if (restoreCamera)
+                    {
+                        try
+                        {
+                            vp.SetCameraLocations(savedCamTarget, savedCamLoc);
+                            vp.CameraUp = savedCamUp;
+                            if (savedSelectedIds != null && savedSelectedIds.Count > 0)
+                            {
+                                doc.Objects.UnselectAll();
+                                foreach (Guid sid in savedSelectedIds)
+                                {
+                                    doc.Objects.Select(sid, select: true, syncHighlight: true, persistentSelect: true);
+                                }
+                            }
+                            targetView.Redraw();
+                        }
+                        catch { }
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -218,7 +303,11 @@ namespace GhCopilot.Gh.Canvas
             }
         }
 
-        private static string? TryCaptureViewPngBase64(RhinoView activeView, int maxW = MaxCaptureWidth, int maxH = MaxCaptureHeight)
+        private static string? TryCaptureViewPngBase64(
+            RhinoView activeView,
+            int maxW = MaxCaptureWidth,
+            int maxH = MaxCaptureHeight,
+            bool showGridAndAxes = true)
         {
             try
             {
@@ -231,7 +320,7 @@ namespace GhCopilot.Gh.Canvas
                 int w = Math.Max(160, (int)Math.Round(srcW * scale));
                 int h = Math.Max(120, (int)Math.Round(srcH * scale));
 
-                using Bitmap? bmp = activeView.CaptureToBitmap(new Size(w, h), grid: true, worldAxes: true, cplaneAxes: false);
+                using Bitmap? bmp = activeView.CaptureToBitmap(new Size(w, h), grid: showGridAndAxes, worldAxes: showGridAndAxes, cplaneAxes: false);
                 if (bmp is null)
                 {
                     return null;
