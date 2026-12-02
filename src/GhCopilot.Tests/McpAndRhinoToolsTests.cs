@@ -74,6 +74,36 @@ namespace GhCopilot.Tests
         }
 
         [Fact]
+        public void ScopedMcpConfigStore_ParsesStandardMcpServersObjectFormat()
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "gh_mcp_obj_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                string cfgPath = Path.Combine(tmpDir, "mcp.json");
+                string json = """
+                {
+                  "mcpServers": {
+                    "rhino-ai": { "command": "uvx", "args": ["rhinoai"], "scope": "rhino", "enabled": true },
+                    "revit-ext": { "command": "npx", "args": ["-y", "revit-mcp"], "scope": "revit", "enabled": true },
+                    "disabled-srv": { "command": "node", "args": ["off.js"], "scope": "both", "enabled": false }
+                  }
+                }
+                """;
+                File.WriteAllText(cfgPath, json);
+
+                List<ScopedMcpServerEntry> rhinoEntries = ScopedMcpConfigStore.Load(cfgPath, McpServerScope.Rhino);
+                Assert.Contains(rhinoEntries, s => s.Name == "rhino-ai" && s.Enabled && s.Scope == McpServerScope.Rhino);
+                Assert.Contains(rhinoEntries, s => s.Name == "disabled-srv" && !s.Enabled);
+                Assert.DoesNotContain(rhinoEntries, s => s.Name == "revit-ext");
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        [Fact]
         public void RhinoToolSchemaFactory_BuildsGeminiSafeSchemas_AndParsesOps()
         {
             List<LlmToolDeclaration> decls = RhinoToolSchemaFactory.BuildToolDeclarations();

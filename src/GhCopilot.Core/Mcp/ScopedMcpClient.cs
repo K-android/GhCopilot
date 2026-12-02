@@ -82,51 +82,29 @@ namespace GhCopilot.Core.Mcp
                 if (!File.Exists(target)) return list;
                 string raw = File.ReadAllText(target, Encoding.UTF8);
                 using JsonDocument doc = JsonDocument.Parse(raw);
-                if (doc.RootElement.ValueKind != JsonValueKind.Array) return list;
 
-                foreach (JsonElement el in doc.RootElement.EnumerateArray())
+                if (doc.RootElement.ValueKind == JsonValueKind.Array)
                 {
-                    if (el.ValueKind != JsonValueKind.Object) continue;
-                    string name = el.TryGetProperty("name", out JsonElement n) && n.ValueKind == JsonValueKind.String ? (n.GetString() ?? "") : "";
-                    string cmd = el.TryGetProperty("command", out JsonElement c) && c.ValueKind == JsonValueKind.String ? (c.GetString() ?? "") : "";
-                    bool enabled = !el.TryGetProperty("enabled", out JsonElement en) || en.ValueKind != JsonValueKind.False;
-                    string scopeRaw = el.TryGetProperty("scope", out JsonElement sc) && sc.ValueKind == JsonValueKind.String ? (sc.GetString() ?? "") : McpServerScope.Both;
-
-                    var entry = new ScopedMcpServerEntry
+                    foreach (JsonElement el in doc.RootElement.EnumerateArray())
                     {
-                        Name = name,
-                        Command = cmd,
-                        Enabled = enabled,
-                        Scope = McpServerScope.Normalize(scopeRaw)
-                    };
-
-                    if (el.TryGetProperty("args", out JsonElement a) && a.ValueKind == JsonValueKind.Array)
-                    {
-                        foreach (JsonElement arg in a.EnumerateArray())
+                        ScopedMcpServerEntry? entry = TryParseEntry(string.Empty, el);
+                        if (entry != null && McpServerScope.MatchesHost(entry.Scope, hostScope))
                         {
-                            if (arg.ValueKind == JsonValueKind.String)
-                            {
-                                entry.Args.Add(arg.GetString() ?? "");
-                            }
+                            list.Add(entry);
                         }
                     }
-
-                    if (el.TryGetProperty("env", out JsonElement ev) && ev.ValueKind == JsonValueKind.Object)
+                }
+                else if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                         doc.RootElement.TryGetProperty("mcpServers", out JsonElement serversObj) &&
+                         serversObj.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (JsonProperty srvProp in serversObj.EnumerateObject())
                     {
-                        foreach (JsonProperty p in ev.EnumerateObject())
+                        ScopedMcpServerEntry? entry = TryParseEntry(srvProp.Name, srvProp.Value);
+                        if (entry != null && McpServerScope.MatchesHost(entry.Scope, hostScope))
                         {
-                            if (p.Value.ValueKind == JsonValueKind.String)
-                            {
-                                entry.Env[p.Name] = p.Value.GetString() ?? "";
-                            }
+                            list.Add(entry);
                         }
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(entry.Name) &&
-                        !string.IsNullOrWhiteSpace(entry.Command) &&
-                        McpServerScope.MatchesHost(entry.Scope, hostScope))
-                    {
-                        list.Add(entry);
                     }
                 }
             }
@@ -136,6 +114,62 @@ namespace GhCopilot.Core.Mcp
             }
 
             return list;
+        }
+
+        private static ScopedMcpServerEntry? TryParseEntry(string fallbackName, JsonElement el)
+        {
+            if (el.ValueKind != JsonValueKind.Object) return null;
+            string name = el.TryGetProperty("name", out JsonElement n) && n.ValueKind == JsonValueKind.String
+                ? (n.GetString() ?? fallbackName)
+                : fallbackName;
+            string cmd = el.TryGetProperty("command", out JsonElement c) && c.ValueKind == JsonValueKind.String
+                ? (c.GetString() ?? "")
+                : "";
+            bool enabled = !el.TryGetProperty("enabled", out JsonElement en) || en.ValueKind != JsonValueKind.False;
+            if (el.TryGetProperty("disabled", out JsonElement dis) && dis.ValueKind == JsonValueKind.True)
+            {
+                enabled = false;
+            }
+            string scopeRaw = el.TryGetProperty("scope", out JsonElement sc) && sc.ValueKind == JsonValueKind.String
+                ? (sc.GetString() ?? "")
+                : McpServerScope.Both;
+
+            var entry = new ScopedMcpServerEntry
+            {
+                Name = (name ?? string.Empty).Trim(),
+                Command = cmd.Trim(),
+                Enabled = enabled,
+                Scope = McpServerScope.Normalize(scopeRaw)
+            };
+
+            if (el.TryGetProperty("args", out JsonElement a) && a.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement arg in a.EnumerateArray())
+                {
+                    if (arg.ValueKind == JsonValueKind.String)
+                    {
+                        entry.Args.Add(arg.GetString() ?? "");
+                    }
+                }
+            }
+
+            if (el.TryGetProperty("env", out JsonElement ev) && ev.ValueKind == JsonValueKind.Object)
+            {
+                foreach (JsonProperty p in ev.EnumerateObject())
+                {
+                    if (p.Value.ValueKind == JsonValueKind.String)
+                    {
+                        entry.Env[p.Name] = p.Value.GetString() ?? "";
+                    }
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(entry.Name) || string.IsNullOrWhiteSpace(entry.Command))
+            {
+                return null;
+            }
+
+            return entry;
         }
 
         public static string SanitizeSegment(string raw)
