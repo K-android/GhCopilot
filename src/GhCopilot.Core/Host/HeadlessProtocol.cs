@@ -34,6 +34,9 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("learnMode")]
         public bool LearnMode { get; set; }
+
+        [JsonPropertyName("rawPrompt")]
+        public string? RawPrompt { get; set; }
     }
 
     public sealed class HeadlessPromptResponse
@@ -103,6 +106,9 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("liveScriptJson")]
         public string? LiveScriptJson { get; set; }
+
+        [JsonPropertyName("originalPrompt")]
+        public string? OriginalPrompt { get; set; }
 
         [JsonPropertyName("createdObjectIds")]
         public List<string> CreatedObjectIds { get; set; } = new List<string>();

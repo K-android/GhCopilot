@@ -23,8 +23,54 @@ namespace GhCopilot.Core.Llm
         }
 
         private static readonly Regex RhinoDirectIntentRegex = new Regex(
-            @"\b(?:display\s*mode|shaded|rendered|wireframe|ghosted|arctic|raytraced|monochrome|zoom\s*(?:extents|selected|all)|camera|viewport|perspective\s*view|top\s*view|front\s*view|right\s*view|left\s*view|layer|layers|hide|unhide|show\s*(?:all|hidden|layer)|select\s*(?:all|curves|breps|meshes|points|objects|layer)|rename|color|colour|paint|without\s+grasshopper|directly\s+in\s+rhino|in\s+rhino\s+directly)\b",
+            @"\b(?:display\s*mode|shaded|rendered|wireframe|ghosted|arctic|raytraced|monochrome|zoom\s*(?:extents|selected|all)|camera|viewport|perspective\s*view|top\s*view|front\s*view|right\s*view|left\s*view|layer|layers|hide|unhide|show\s*(?:all|hidden|layer)|select\s*(?:all|curves|breps|meshes|points|objects|layer)|rename|color|colour|paint|without\s+grasshopper|directly\s+in\s+rhino|in\s+rhino\s+directly|in\s+(?:this\s+|the\s+)?rhino(?:\s+viewport)?|rhino\s+viewport|(?:generate|build|create|model|make|run|do)\s+(?:it\s+)?directly|rhino\s+directly|direct\s+rhino|rhino\s+3d)\b",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex CreationOrModelingVerbRegex = new Regex(
+            @"\b(?:create|make|build|generate|model|design|draw|extrude|loft|sweep|twist|array|panel|facade|stair|staircase|tower|canopy|pavilion|roof|bridge|chair|table|shell|truss|sculpture|massing)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex ReadOnlyQuestionStartRegex = new Regex(
+            @"^(?:what|how|why|where|when|which|who|explain|inspect|list|count|show|check|measure|audit|analyze|analyse|find|describe|help|tell\s+me)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex CasualOrChoiceReplyRegex = new Regex(
+            @"^(?:selected\s+option\b|ok\b|okay\b|yes\b|yeah\b|yep\b|no\b|nope\b|sure\b|thanks\b|thank\s+you\b|hi\b|hello\b|hey\b)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly string[] MetadataBlockMarkers =
+        {
+            "[PROVEN RHINO/GH KNOWLEDGE SKILLS",
+            "[CURATED RHINO/GH RECIPES",
+            "[PROJECT CONTEXT",
+            "[USER PREFERENCES",
+            "[ATTACHED ",
+            "[DOCUMENT WORKSPACE]"
+        };
+
+        /// <summary>
+        /// Strips injected RAG / playbook / context metadata blocks so mode detection inspects only the user's request.
+        /// </summary>
+        public static string ExtractUserIntentText(string? prompt)
+        {
+            if (string.IsNullOrWhiteSpace(prompt))
+            {
+                return string.Empty;
+            }
+
+            string raw = prompt!;
+            int earliestIndex = raw.Length;
+            foreach (string marker in MetadataBlockMarkers)
+            {
+                int idx = raw.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+                if (idx >= 0 && idx < earliestIndex)
+                {
+                    earliestIndex = idx;
+                }
+            }
+
+            return raw.Substring(0, earliestIndex).Trim();
+        }
 
         private static readonly Regex RhinoToolSuiteIntentRegex = new Regex(
             @"\b(?:bake\b[^.!?\n]{0,60}\b(?:gh|grasshopper|selected|connected|document|canvas|bim|layer|layers|rhino)\b|(?:clean\s*up|cleanup)\s+(?:this\s+|the\s+|my\s+)?(?:messy\s+)?(?:rhino\s+)?model\b|\bmessy\s+model\b|\bpurge\s+empty\s+layers?\b|\bremove\s+(?:duplicates?|slivers?)\b|\baudit\s+(?:this\s+|the\s+|my\s+)?(?:rhino\s+)?model\b|(?:tidy|auto[- ]?group|organize|clean\s*up)\s+(?:my\s+|the\s+|this\s+)?(?:gh|grasshopper|canvas|definition)\b|(?:create|add|make|mark)\s+(?:a\s+|an\s+)?(?:(?:editable|locked?|protected|canvas|workspace)\s+)+(?:zone|workspace|lock)\b|\b(?:lock|unlock)\s+(?:selected\s+)?(?:gh|grasshopper)?\s*(?:components?|nodes?|group)\b|\bcanvas\s+map\b|(?:jump\s+to|focus\s+(?:on\s+)?|pan\s+to|zoom\s+to|locate)\b[^.!?\n]{0,60}\b(?:gh|grasshopper)?\s*(?:group|door|doors|component|node|canvas)\b|(?:list|show|map|search|find)\s+(?:all\s+|the\s+)?(?:gh|grasshopper)\s+(?:groups?|doors?|canvas|map)\b|(?:capture|screenshot|render|snap)\b[^.!?\n]{0,50}\b(?:gh|grasshopper)\s+canvas\b|(?:image|photo|picture|sketch)\s*(?:to|->)\s*(?:3d|rhino|blockout|model)\b|(?:build|model|reconstruct|convert)\b[^.!?\n]{0,40}\b(?:3d|blockout)\b[^.!?\n]{0,40}\b(?:image|photo|picture|sketch)\b|(?:from\s+(?:this\s+|the\s+|an?\s+)?(?:attached\s+)?(?:image|photo|picture|sketch))\b[^.!?\n]{0,40}\b(?:3d|blockout|model|reconstruct|build)\b)",
@@ -55,7 +101,7 @@ namespace GhCopilot.Core.Llm
                 return CopilotWorkMode.Grasshopper;
             }
 
-            string text = prompt ?? string.Empty;
+            string text = ExtractUserIntentText(prompt);
             if (!string.IsNullOrWhiteSpace(text))
             {
                 if (RhinoToolSuiteIntentRegex.IsMatch(text))
@@ -63,18 +109,62 @@ namespace GhCopilot.Core.Llm
                     return CopilotWorkMode.RhinoDirect;
                 }
 
-                if (GrasshopperIntentRegex.IsMatch(text))
+                bool hasDirectIntent = RhinoDirectIntentRegex.IsMatch(text);
+                bool hasGhIntent = GrasshopperIntentRegex.IsMatch(text);
+
+                if (hasDirectIntent && !hasGhIntent)
+                {
+                    return CopilotWorkMode.RhinoDirect;
+                }
+
+                if (hasGhIntent)
                 {
                     return CopilotWorkMode.Grasshopper;
                 }
 
-                if (RhinoDirectIntentRegex.IsMatch(text))
+                if (hasDirectIntent)
                 {
                     return CopilotWorkMode.RhinoDirect;
                 }
             }
 
             return isGrasshopperOpen ? CopilotWorkMode.Grasshopper : CopilotWorkMode.RhinoDirect;
+        }
+
+        public static bool ShouldAskExecutionTarget(string? rawPrompt, bool isGrasshopperOpen)
+        {
+            string text = ExtractUserIntentText(rawPrompt);
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            if (RhinoToolSuiteIntentRegex.IsMatch(text) ||
+                RhinoDirectIntentRegex.IsMatch(text) ||
+                GrasshopperIntentRegex.IsMatch(text))
+            {
+                return false;
+            }
+
+            if (text.IndexOf("grasshopper 2", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                text.IndexOf(".ghz", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                Regex.IsMatch(text, @"\bgh(?:1|2)?\b", RegexOptions.IgnoreCase))
+            {
+                return false;
+            }
+
+            if (CasualOrChoiceReplyRegex.IsMatch(text))
+            {
+                return false;
+            }
+
+            bool hasCreationVerb = CreationOrModelingVerbRegex.IsMatch(text);
+            if (ReadOnlyQuestionStartRegex.IsMatch(text) || (!hasCreationVerb && text.EndsWith("?", StringComparison.Ordinal)))
+            {
+                return false;
+            }
+
+            return hasCreationVerb;
         }
 
         public static string BuildSystem()

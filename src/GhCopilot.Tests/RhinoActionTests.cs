@@ -877,6 +877,44 @@ namespace GhCopilot.Tests
                     useRhinoSelection: false));
         }
 
+        [Fact]
+        public void ExtractUserIntentAndResolveMode_IgnoresInjectedPlaybookMetadata_AndDetectsDirectVsAmbiguous()
+        {
+            string enrichedDirectPrompt =
+                "create a sample spiral staircase in this rhino viewport - assume dimensions\n\n" +
+                "[PROVEN RHINO/GH KNOWLEDGE SKILLS FROM PRIOR SUCCESSFUL RUNS — REUSE IF APPLICABLE]:\n" +
+                "- [STARTER · 1x · slug:grasshopper-authoring] Grasshopper Authoring: component panel recipe definition";
+
+            Assert.Equal(
+                "create a sample spiral staircase in this rhino viewport - assume dimensions",
+                RhinoPromptBuilder.ExtractUserIntentText(enrichedDirectPrompt));
+
+            Assert.Equal(
+                CopilotWorkMode.RhinoDirect,
+                RhinoPromptBuilder.ResolveEffectiveMode(
+                    CopilotWorkMode.Auto,
+                    enrichedDirectPrompt,
+                    isGrasshopperOpen: false,
+                    useRhinoSelection: false));
+
+            string enrichedGenerateDirectly =
+                "generate it directly\n\n[PROVEN RHINO/GH KNOWLEDGE SKILLS]: Grasshopper slider panel component";
+            Assert.Equal(
+                CopilotWorkMode.RhinoDirect,
+                RhinoPromptBuilder.ResolveEffectiveMode(
+                    CopilotWorkMode.Auto,
+                    enrichedGenerateDirectly,
+                    isGrasshopperOpen: false,
+                    useRhinoSelection: false));
+
+            Assert.True(RhinoPromptBuilder.ShouldAskExecutionTarget("create a spiral staircase", isGrasshopperOpen: false));
+            Assert.True(RhinoPromptBuilder.ShouldAskExecutionTarget("create a spiral staircase", isGrasshopperOpen: true));
+            Assert.False(RhinoPromptBuilder.ShouldAskExecutionTarget("create a sample spiral staircase in this rhino viewport - assume dimensions", isGrasshopperOpen: false));
+            Assert.False(RhinoPromptBuilder.ShouldAskExecutionTarget("create a parametric spiral staircase in grasshopper", isGrasshopperOpen: false));
+            Assert.False(RhinoPromptBuilder.ShouldAskExecutionTarget("what objects are currently selected?", isGrasshopperOpen: false));
+            Assert.False(RhinoPromptBuilder.ShouldAskExecutionTarget("Selected option 1: 3D Studio Preset", isGrasshopperOpen: false));
+        }
+
         private sealed class StubHttpHandler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;

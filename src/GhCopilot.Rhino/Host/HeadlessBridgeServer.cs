@@ -108,7 +108,8 @@ namespace GhCopilot.Rhino.Host
         {
             string host = DetectHostType();
             string requestedModeNorm = (request?.Mode ?? string.Empty).Trim().ToLowerInvariant();
-            bool allowEmptyPrompt = requestedModeNorm == "rhino_context"
+            bool allowEmptyPrompt = requestedModeNorm == "ping"
+                || requestedModeNorm == "rhino_context"
                 || requestedModeNorm == "preview_accept"
                 || requestedModeNorm == "preview_reject"
                 || requestedModeNorm == "live_script_list"
@@ -126,6 +127,30 @@ namespace GhCopilot.Rhino.Host
                 };
                 emptyErr.Errors.Add("Prompt must not be empty.");
                 return emptyErr;
+            }
+
+            if (requestedModeNorm == "ping")
+            {
+                bool hasDoc = false;
+                bool gh1Open = false;
+                bool gh2Open = false;
+                try
+                {
+                    RhinoApp.InvokeOnUiThread((Action)(() =>
+                    {
+                        hasDoc = RhinoDoc.ActiveDoc != null;
+                        gh1Open = CopilotHostRegistry.GrasshopperBridge?.IsCanvasCreated == true;
+                        gh2Open = CopilotHostRegistry.Grasshopper2Bridge?.IsCanvasCreated == true;
+                    }));
+                }
+                catch { }
+                return new HeadlessPromptResponse
+                {
+                    Status = "ok",
+                    Summary = "pong",
+                    Explanation = $"doc={hasDoc};gh1={gh1Open};gh2={gh2Open}",
+                    Host = host
+                };
             }
 
             if (requestedModeNorm == "preview_accept" || requestedModeNorm == "preview_reject")
@@ -751,9 +776,57 @@ namespace GhCopilot.Rhino.Host
 
             try
             {
+                string userIntentText = RhinoPromptBuilder.ExtractUserIntentText(
+                    !string.IsNullOrWhiteSpace(request.RawPrompt) ? request.RawPrompt : request.Prompt);
+                bool isAutoMode = string.IsNullOrWhiteSpace(requestedModeNorm) || requestedModeNorm == "auto";
+                bool isGhOpenNow = CopilotHostRegistry.GrasshopperBridge?.IsCanvasCreated == true
+                    || CopilotHostRegistry.Grasshopper2Bridge?.IsCanvasCreated == true;
+
+                if (isAutoMode && !request.LearnMode && RhinoPromptBuilder.ShouldAskExecutionTarget(userIntentText, isGhOpenNow))
+                {
+                    string diagMsg = isGhOpenNow
+                        ? "Grasshopper canvas is currently open, and your request can be built either directly in Rhino 3D or as a parametric Grasshopper script."
+                        : "Grasshopper is currently closed, and your request can be built directly in Rhino 3D or by launching Grasshopper to create a parametric script.";
+                    string choiceJson = JsonSerializer.Serialize(new
+                    {
+                        summary = "Choose Rhino 3D or Grasshopper",
+                        diagnosis = diagMsg,
+                        feasibility = "needs_decision",
+                        question = "Where should Mantis build this?",
+                        allowCustomAnswer = true,
+                        options = new[]
+                        {
+                            new
+                            {
+                                id = "rhino_direct",
+                                label = "Build directly in Rhino 3D",
+                                description = "Create editable native geometry directly in the active Rhino viewport (no Grasshopper needed).",
+                                recommended = !isGhOpenNow
+                            },
+                            new
+                            {
+                                id = "grasshopper_script",
+                                label = "Create a Grasshopper script (.gh)",
+                                description = isGhOpenNow
+                                    ? "Generate a parametric component graph on the open Grasshopper canvas."
+                                    : "Launch Grasshopper, wait for the canvas to open, and generate a parametric component graph.",
+                                recommended = isGhOpenNow
+                            }
+                        }
+                    });
+                    return new HeadlessPromptResponse
+                    {
+                        Status = "user_choices",
+                        Summary = "Choose Rhino 3D or Grasshopper",
+                        Host = host,
+                        UserChoiceJson = choiceJson,
+                        OriginalPrompt = userIntentText
+                    };
+                }
+
                 CopilotWorkMode mode = request.LearnMode
                     ? CopilotWorkMode.RhinoDirect
-                    : ResolveRequestedMode(request.Mode, request.Prompt);
+                    : ResolveRequestedMode(request.Mode, userIntentText);
 
                 if (mode == CopilotWorkMode.RhinoDirect)
                 {
@@ -835,6 +908,7 @@ namespace GhCopilot.Rhino.Host
                     }
 
                     HeadlessPromptResponse mapped = MapResponse(resp, host);
+                    mapped.OriginalPrompt = userIntentText;
                     mapped.Steps.AddRange(steps);
                     return mapped;
                 }
@@ -866,7 +940,7 @@ namespace GhCopilot.Rhino.Host
                 }
 
                 IGrasshopperHostBridge? ghBridge = CopilotHostRegistry.GrasshopperBridge;
-                if (ghBridge is null)
+                if (ghBridge is null || !ghBridge.IsCanvasCreated)
                 {
                     ghBridge = await EnsureGrasshopperLoadedAsync(timeoutCts.Token).ConfigureAwait(false);
                 }
@@ -878,12 +952,12 @@ namespace GhCopilot.Rhino.Host
                     fellBackToGh2 = true;
                 }
 
-                if (ghBridge is null)
+                if (ghBridge is null || !ghBridge.IsCanvasCreated)
                 {
                     var missingGh = new HeadlessPromptResponse
                     {
                         Status = "error",
-                        Summary = "Grasshopper host bridge is unavailable. Open Grasshopper or send mode='rhino'.",
+                        Summary = "Grasshopper canvas did not open within 25 seconds. Please open Grasshopper in Rhino and retry, or choose 'Build directly in Rhino 3D'.",
                         Host = host
                     };
                     missingGh.Errors.Add(missingGh.Summary);
@@ -892,6 +966,7 @@ namespace GhCopilot.Rhino.Host
 
                 CopilotGenerationResponse ghResp = await InvokeGhBridgeAsync(ghBridge, request, timeoutCts.Token).ConfigureAwait(false);
                 HeadlessPromptResponse ghMapped = MapResponse(ghResp, host);
+                ghMapped.OriginalPrompt = userIntentText;
                 ghMapped.Steps.Add(fellBackToGh2
                     ? "1. Resolved Grasshopper 2 execution mode (fallback from GH1)"
                     : "1. Resolved Grasshopper execution mode");
@@ -994,7 +1069,7 @@ namespace GhCopilot.Rhino.Host
 
         private static async Task<IGrasshopperHostBridge?> EnsureGrasshopper2LoadedAsync(CancellationToken cancellationToken)
         {
-            if (CopilotHostRegistry.Grasshopper2Bridge != null)
+            if (CopilotHostRegistry.Grasshopper2Bridge != null && CopilotHostRegistry.Grasshopper2Bridge.IsCanvasCreated)
             {
                 return CopilotHostRegistry.Grasshopper2Bridge;
             }
@@ -1018,15 +1093,17 @@ namespace GhCopilot.Rhino.Host
                 return null;
             }
 
-            for (int i = 0; i < 20; i++)
+            for (int i = 0; i < 80; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (CopilotHostRegistry.Grasshopper2Bridge != null)
+                IGrasshopperHostBridge? bridge = CopilotHostRegistry.Grasshopper2Bridge;
+                if (bridge != null && bridge.IsCanvasCreated)
                 {
-                    return CopilotHostRegistry.Grasshopper2Bridge;
+                    await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+                    return bridge;
                 }
 
-                await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+                await Task.Delay(250, cancellationToken).ConfigureAwait(false);
             }
 
             return CopilotHostRegistry.Grasshopper2Bridge;
@@ -1034,9 +1111,10 @@ namespace GhCopilot.Rhino.Host
 
         private static async Task<IGrasshopperHostBridge?> EnsureGrasshopperLoadedAsync(CancellationToken cancellationToken)
         {
-            if (CopilotHostRegistry.GrasshopperBridge != null)
+            IGrasshopperHostBridge? existing = CopilotHostRegistry.GrasshopperBridge;
+            if (existing != null && existing.IsCanvasCreated)
             {
-                return CopilotHostRegistry.GrasshopperBridge;
+                return existing;
             }
 
             try
@@ -1045,7 +1123,11 @@ namespace GhCopilot.Rhino.Host
                 {
                     try
                     {
-                        RhinoApp.RunScript("_-Grasshopper _Window _Show _Enter", false);
+                        RhinoApp.RunScript("_Grasshopper", false);
+                        if (CopilotHostRegistry.GrasshopperBridge != null && !CopilotHostRegistry.GrasshopperBridge.IsCanvasCreated)
+                        {
+                            RhinoApp.RunScript("_-Grasshopper _Window _Show _Enter", false);
+                        }
                     }
                     catch (Exception)
                     {
@@ -1058,15 +1140,17 @@ namespace GhCopilot.Rhino.Host
                 return null;
             }
 
-            for (int i = 0; i < 20; i++)
+            for (int i = 0; i < 100; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (CopilotHostRegistry.GrasshopperBridge != null)
+                IGrasshopperHostBridge? bridge = CopilotHostRegistry.GrasshopperBridge;
+                if (bridge != null && bridge.IsCanvasCreated)
                 {
-                    return CopilotHostRegistry.GrasshopperBridge;
+                    await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+                    return bridge;
                 }
 
-                await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+                await Task.Delay(250, cancellationToken).ConfigureAwait(false);
             }
 
             return CopilotHostRegistry.GrasshopperBridge;
