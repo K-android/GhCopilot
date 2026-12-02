@@ -103,6 +103,10 @@ namespace GhCopilot.Core.Rhino
         public const string ToolInspectRhinoSelection = "inspect_rhino_selection";
         public const string ToolRunRhinoPython = "run_rhino_python";
         public const string ToolSaveLiveScript = "save_live_script";
+        public const string ToolBakeGrasshopperToRhino = "bake_grasshopper_to_rhino";
+        public const string ToolCleanupRhinoModel = "cleanup_rhino_model";
+        public const string ToolOrganizeGrasshopperCanvas = "organize_grasshopper_canvas";
+        public const string ToolNavigateGrasshopperCanvas = "navigate_grasshopper_canvas";
         public const string ToolCaptureRhinoViewport = "capture_rhino_viewport";
         public const string ToolInspectBimSyncState = "inspect_bim_sync_state";
         public const string ToolLookupRhinoApi = "lookup_rhino_api";
@@ -306,6 +310,123 @@ namespace GhCopilot.Core.Rhino
                             }
                         },
                         required = new[] { "title", "code", "params" }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolBakeGrasshopperToRhino,
+                    Description = "Bake Grasshopper geometry into Rhino with 3-scope control (selected components, connected upstream/downstream graph, or entire GH document) and automatic BIM / firm layer routing.",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            scope = new
+                            {
+                                type = "string",
+                                description = "Bake scope: 'selected' (selected GH components), 'connected' (connected graph), or 'document' (whole GH document)."
+                            },
+                            layer = new
+                            {
+                                type = "string",
+                                description = "Optional explicit target Rhino layer path (overrides auto-layering when specified)."
+                            },
+                            bimCategory = new
+                            {
+                                type = "string",
+                                description = "Optional BIM discipline/category for firm auto-layering (e.g. 'Walls', 'Structural Framing', 'Curtain Panels', 'Floors', 'Roofs', 'Columns')."
+                            },
+                            autoLayer = new
+                            {
+                                type = "boolean",
+                                description = "Default true: route baked geometry automatically to structured BIM / firm layers."
+                            }
+                        },
+                        required = new[] { "scope" }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolCleanupRhinoModel,
+                    Description = "Scan or clean a messy Rhino 3D model: detect/remove duplicate objects and micro-slivers, heal open Breps, route loose Default-layer objects to BIM layers, and purge empty layers (creates automatic .3dm backup + single Undo when applyFixes=true).",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            applyFixes = new
+                            {
+                                type = "boolean",
+                                description = "False to scan/audit and report issues read-only; true to apply cleanup fixes safely with automatic backup and 1 Undo."
+                            },
+                            removeDuplicates = new { type = "boolean", description = "Remove exact/overlapping duplicate objects (default true)." },
+                            removeSlivers = new { type = "boolean", description = "Remove tiny micro-sliver curves/surfaces below tolerance (default true)." },
+                            healOpenBreps = new { type = "boolean", description = "Attempt CapPlanarHoles / join on open polysurfaces (default false)." },
+                            autoLayerDefaults = new { type = "boolean", description = "Move geometry off Default layer to discipline/type layers (default true)." },
+                            purgeEmptyLayers = new { type = "boolean", description = "Delete unused empty layers (default true)." }
+                        },
+                        required = new[] { "applyFixes" }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolOrganizeGrasshopperCanvas,
+                    Description = "Tidy and auto-group the active Grasshopper canvas by data-flow stage, or create an Editable Workspace Zone / Protected Lock Zone around selected GH components.",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            action = new
+                            {
+                                type = "string",
+                                description = "Action: 'group' (tidy layout + color-group canvas by stage), 'zone' (editable workspace around selection), or 'lock' (protected lock zone around selection)."
+                            },
+                            name = new
+                            {
+                                type = "string",
+                                description = "Optional label for the created workspace zone or lock zone."
+                            }
+                        },
+                        required = new[] { "action" }
+                    })
+                },
+                new LlmToolDeclaration
+                {
+                    Name = ToolNavigateGrasshopperCanvas,
+                    Description = "Inspect the Grasshopper Canvas Map (groups, summary cards, wireless/door links, components matching a search query) or focus/pan/zoom/select a component, group, or door on the GH canvas.",
+                    ParametersSchemaJson = JsonSerializer.Serialize(new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            action = new
+                            {
+                                type = "string",
+                                description = "'inspect' to list/search groups, doors, and components; 'focus' to pan, zoom, and select a matching object or GUID on the GH canvas."
+                            },
+                            query = new
+                            {
+                                type = "string",
+                                description = "Search text for component name, nickname, group name, or door label."
+                            },
+                            guid = new
+                            {
+                                type = "string",
+                                description = "Optional exact GH component/group InstanceGuid to focus directly."
+                            },
+                            select = new
+                            {
+                                type = "boolean",
+                                description = "Select target object on the GH canvas when focusing (default true)."
+                            },
+                            zoom = new
+                            {
+                                type = "number",
+                                description = "Optional GH canvas zoom scale when focusing (e.g. 1.0)."
+                            }
+                        },
+                        required = new[] { "action" }
                     })
                 },
                 new LlmToolDeclaration

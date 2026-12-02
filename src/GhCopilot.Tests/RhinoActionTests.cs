@@ -478,6 +478,24 @@ namespace GhCopilot.Tests
             Assert.Equal(expected, actual);
         }
 
+        [Theory]
+        [InlineData("bake selected Grasshopper outputs to Walls layer", true, CopilotWorkMode.RhinoDirect)]
+        [InlineData("bake the whole GH document with BIM auto layering", true, CopilotWorkMode.RhinoDirect)]
+        [InlineData("clean up this messy model and purge empty layers", true, CopilotWorkMode.RhinoDirect)]
+        [InlineData("tidy my Grasshopper canvas and auto group nodes", true, CopilotWorkMode.RhinoDirect)]
+        [InlineData("create a locked zone around selected components", true, CopilotWorkMode.RhinoDirect)]
+        [InlineData("show the Grasshopper canvas map and doors", true, CopilotWorkMode.RhinoDirect)]
+        [InlineData("jump to the Facade Panels group on canvas", true, CopilotWorkMode.RhinoDirect)]
+        [InlineData("build a Voronoi facade definition in Grasshopper", true, CopilotWorkMode.Grasshopper)]
+        public void ResolveEffectiveMode_RoutesMantisUtilityToolPromptsToRhinoDirectEvenWhenGhOpen(
+            string prompt,
+            bool isGhOpen,
+            CopilotWorkMode expected)
+        {
+            CopilotWorkMode actual = RhinoPromptBuilder.ResolveEffectiveMode(CopilotWorkMode.Auto, prompt, isGhOpen, useRhinoSelection: false);
+            Assert.Equal(expected, actual);
+        }
+
         [Fact]
         public void PlanFirstSystem_IncludesInstalledPluginsAndShortlist_AndEnforcesComponentFirstOverPython()
         {

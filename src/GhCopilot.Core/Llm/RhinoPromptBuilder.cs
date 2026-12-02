@@ -26,6 +26,10 @@ namespace GhCopilot.Core.Llm
             @"\b(?:display\s*mode|shaded|rendered|wireframe|ghosted|arctic|raytraced|monochrome|zoom\s*(?:extents|selected|all)|camera|viewport|perspective\s*view|top\s*view|front\s*view|right\s*view|left\s*view|layer|layers|hide|unhide|show\s*(?:all|hidden|layer)|select\s*(?:all|curves|breps|meshes|points|objects|layer)|rename|color|colour|paint|without\s+grasshopper|directly\s+in\s+rhino|in\s+rhino\s+directly)\b",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        private static readonly Regex RhinoToolSuiteIntentRegex = new Regex(
+            @"\b(?:bake\b[^.!?\n]{0,60}\b(?:gh|grasshopper|selected|connected|document|canvas|bim|layer|layers|rhino)\b|(?:clean\s*up|cleanup)\s+(?:this\s+|the\s+|my\s+)?(?:messy\s+)?(?:rhino\s+)?model\b|\bmessy\s+model\b|\bpurge\s+empty\s+layers?\b|\bremove\s+(?:duplicates?|slivers?)\b|\baudit\s+(?:this\s+|the\s+|my\s+)?(?:rhino\s+)?model\b|(?:tidy|auto[- ]?group|organize|clean\s*up)\s+(?:my\s+|the\s+|this\s+)?(?:gh|grasshopper|canvas|definition)\b|(?:create|add|make|mark)\s+(?:a\s+|an\s+)?(?:(?:editable|locked?|protected|canvas|workspace)\s+)+(?:zone|workspace|lock)\b|\b(?:lock|unlock)\s+(?:selected\s+)?(?:gh|grasshopper)?\s*(?:components?|nodes?|group)\b|\bcanvas\s+map\b|(?:jump\s+to|focus\s+(?:on\s+)?|pan\s+to|zoom\s+to|locate)\b[^.!?\n]{0,60}\b(?:gh|grasshopper)?\s*(?:group|door|doors|component|node|canvas)\b|(?:list|show|map|search|find)\s+(?:all\s+|the\s+)?(?:gh|grasshopper)\s+(?:groups?|doors?|canvas|map)\b)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         private static readonly Regex GuidText = new Regex(
             @"(?i)(?<![0-9a-f])(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})(?![0-9a-f])",
             RegexOptions.Compiled);
@@ -54,6 +58,11 @@ namespace GhCopilot.Core.Llm
             string text = prompt ?? string.Empty;
             if (!string.IsNullOrWhiteSpace(text))
             {
+                if (RhinoToolSuiteIntentRegex.IsMatch(text))
+                {
+                    return CopilotWorkMode.RhinoDirect;
+                }
+
                 if (GrasshopperIntentRegex.IsMatch(text))
                 {
                     return CopilotWorkMode.Grasshopper;

@@ -1121,6 +1121,244 @@ namespace GhCopilot.Rhino.Host
                             IsError = !lsRes.Ok
                         });
                     }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolBakeGrasshopperToRhino, StringComparison.OrdinalIgnoreCase))
+                    {
+                        anyExecutionAttempted = true;
+                        string scope = "selected";
+                        string? targetLayer = null;
+                        string? bimCategory = null;
+                        bool autoLayer = true;
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                            {
+                                using JsonDocument argsDoc = JsonDocument.Parse(call.ArgumentsJson);
+                                JsonElement root = argsDoc.RootElement;
+                                if (root.TryGetProperty("scope", out JsonElement sEl) && sEl.ValueKind == JsonValueKind.String) scope = sEl.GetString() ?? "selected";
+                                if (root.TryGetProperty("layer", out JsonElement lEl) && lEl.ValueKind == JsonValueKind.String) targetLayer = lEl.GetString();
+                                if (root.TryGetProperty("bimCategory", out JsonElement cEl) && cEl.ValueKind == JsonValueKind.String) bimCategory = cEl.GetString();
+                                if (root.TryGetProperty("autoLayer", out JsonElement aEl) && aEl.ValueKind == JsonValueKind.False) autoLayer = false;
+                            }
+                        }
+                        catch { }
+
+                        if (!(CopilotHostRegistry.GrasshopperBridge is IGrasshopperBakeBridge bakeBridge))
+                        {
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new { ok = false, error = "Grasshopper Bake bridge is unavailable. Open Grasshopper first." }),
+                                IsError = true
+                            });
+                            continue;
+                        }
+
+                        ReportStage($"🧱 Baking Grasshopper ({scope}) to Rhino...");
+                        GhBakeResult bakeRes = bakeBridge.BakeToRhino(scope, targetLayer, bimCategory, autoLayer);
+                        if (bakeRes.Ok)
+                        {
+                            totalCreated += bakeRes.BakedCount;
+                            turnMutatedCount += bakeRes.BakedCount;
+                            if (bakeRes.BakedObjectIds != null && bakeRes.BakedObjectIds.Count > 0)
+                            {
+                                createdObjectIds.AddRange(bakeRes.BakedObjectIds);
+                            }
+                            allNotes.Add(bakeRes.Summary);
+                        }
+                        else if (!string.IsNullOrWhiteSpace(bakeRes.Summary))
+                        {
+                            allWarnings.Add(bakeRes.Summary);
+                        }
+
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(bakeRes),
+                            IsError = !bakeRes.Ok
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolCleanupRhinoModel, StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool applyFixes = false;
+                        bool remDup = true, remSliver = true, healOpen = false, autoLayer = true, purgeEmpty = true;
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                            {
+                                using JsonDocument argsDoc = JsonDocument.Parse(call.ArgumentsJson);
+                                JsonElement root = argsDoc.RootElement;
+                                if (root.TryGetProperty("applyFixes", out JsonElement aEl)) applyFixes = aEl.ValueKind == JsonValueKind.True;
+                                if (root.TryGetProperty("removeDuplicates", out JsonElement dEl)) remDup = dEl.ValueKind != JsonValueKind.False;
+                                if (root.TryGetProperty("removeSlivers", out JsonElement sEl)) remSliver = sEl.ValueKind != JsonValueKind.False;
+                                if (root.TryGetProperty("healOpenBreps", out JsonElement hEl)) healOpen = hEl.ValueKind == JsonValueKind.True;
+                                if (root.TryGetProperty("autoLayerDefaults", out JsonElement lEl)) autoLayer = lEl.ValueKind != JsonValueKind.False;
+                                if (root.TryGetProperty("purgeEmptyLayers", out JsonElement pEl)) purgeEmpty = pEl.ValueKind != JsonValueKind.False;
+                            }
+                        }
+                        catch { }
+
+                        if (applyFixes) anyExecutionAttempted = true;
+                        ReportStage(applyFixes ? "🧹 Cleaning messy Rhino model..." : "🔎 Auditing Rhino model for cleanup issues...");
+                        RhinoCleanupReport cleanReport = await InvokeOnUiAsync(() =>
+                            RhinoModelCleanupService.AuditOrClean(
+                                RhinoDoc.ActiveDoc, applyFixes, remDup, remSliver, healOpen, autoLayer, purgeEmpty)).ConfigureAwait(false);
+
+                        if (string.IsNullOrWhiteSpace(backupFilePath) && !string.IsNullOrWhiteSpace(cleanReport.BackupFilePath))
+                        {
+                            backupFilePath = cleanReport.BackupFilePath;
+                        }
+                        if (applyFixes && cleanReport.FixedCount > 0)
+                        {
+                            totalModified += cleanReport.FixedCount;
+                            turnMutatedCount += cleanReport.FixedCount;
+                            allNotes.Add(cleanReport.Summary);
+                        }
+
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(cleanReport),
+                            IsError = !cleanReport.Ok
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolOrganizeGrasshopperCanvas, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string orgAction = "group";
+                        string orgName = string.Empty;
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                            {
+                                using JsonDocument argsDoc = JsonDocument.Parse(call.ArgumentsJson);
+                                JsonElement root = argsDoc.RootElement;
+                                if (root.TryGetProperty("action", out JsonElement aEl) && aEl.ValueKind == JsonValueKind.String) orgAction = aEl.GetString() ?? "group";
+                                if (root.TryGetProperty("name", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String) orgName = nEl.GetString() ?? string.Empty;
+                            }
+                        }
+                        catch { }
+
+                        if (!(CopilotHostRegistry.GrasshopperBridge is IGrasshopperCanvasOrganizerBridge orgBridge))
+                        {
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new { ok = false, error = "Grasshopper canvas organizer bridge is unavailable. Open Grasshopper first." }),
+                                IsError = true
+                            });
+                            continue;
+                        }
+
+                        ReportStage($"🗂️ Organizing Grasshopper canvas ({orgAction})...");
+                        GhOrganizeResult orgRes = (string.Equals(orgAction, "lock", StringComparison.OrdinalIgnoreCase) ||
+                                                   string.Equals(orgAction, "zone", StringComparison.OrdinalIgnoreCase))
+                            ? orgBridge.CreateCanvasZoneOrLock(orgAction, orgName)
+                            : orgBridge.OrganizeAndGroupCanvas(true);
+
+                        if (orgRes.Ok && !string.IsNullOrWhiteSpace(orgRes.Summary))
+                        {
+                            allNotes.Add(orgRes.Summary);
+                        }
+
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(orgRes),
+                            IsError = !orgRes.Ok
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolNavigateGrasshopperCanvas, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string navAction = "inspect";
+                        string query = string.Empty;
+                        string targetGuid = string.Empty;
+                        bool selectObj = true;
+                        float? zoomVal = null;
+                        try
+                        {
+                            if (!string.IsNullOrWhiteSpace(call.ArgumentsJson))
+                            {
+                                using JsonDocument argsDoc = JsonDocument.Parse(call.ArgumentsJson);
+                                JsonElement root = argsDoc.RootElement;
+                                if (root.TryGetProperty("action", out JsonElement aEl) && aEl.ValueKind == JsonValueKind.String) navAction = aEl.GetString() ?? "inspect";
+                                if (root.TryGetProperty("query", out JsonElement qEl) && qEl.ValueKind == JsonValueKind.String) query = qEl.GetString() ?? string.Empty;
+                                if (root.TryGetProperty("guid", out JsonElement gEl) && gEl.ValueKind == JsonValueKind.String) targetGuid = gEl.GetString() ?? string.Empty;
+                                if (root.TryGetProperty("select", out JsonElement sEl)) selectObj = sEl.ValueKind != JsonValueKind.False;
+                                if (root.TryGetProperty("zoom", out JsonElement zEl) && zEl.ValueKind == JsonValueKind.Number && zEl.TryGetSingle(out float zf)) zoomVal = zf;
+                            }
+                        }
+                        catch { }
+
+                        if (!(CopilotHostRegistry.GrasshopperBridge is IGrasshopperNavigatorBridge navBridge))
+                        {
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new { ok = false, error = "Grasshopper navigator bridge is unavailable. Open Grasshopper first." }),
+                                IsError = true
+                            });
+                            continue;
+                        }
+
+                        if (string.Equals(navAction, "focus", StringComparison.OrdinalIgnoreCase))
+                        {
+                            GhCanvasMapResult? lookupMap = null;
+                            if (string.IsNullOrWhiteSpace(targetGuid) && !string.IsNullOrWhiteSpace(query))
+                            {
+                                lookupMap = navBridge.InspectCanvasNavigation(query);
+                                string qLower = query.Trim().ToLowerInvariant();
+                                targetGuid = lookupMap.Groups?.FirstOrDefault(g =>
+                                        !string.IsNullOrWhiteSpace(g.InstanceGuid) &&
+                                        (g.Name ?? string.Empty).IndexOf(qLower, StringComparison.OrdinalIgnoreCase) >= 0)?.InstanceGuid
+                                    ?? lookupMap.Matches?.FirstOrDefault(m => !string.IsNullOrWhiteSpace(m.InstanceGuid))?.InstanceGuid
+                                    ?? lookupMap.Doors?.FirstOrDefault(d =>
+                                        !string.IsNullOrWhiteSpace(d.ToGuid) &&
+                                        (d.Name ?? string.Empty).IndexOf(qLower, StringComparison.OrdinalIgnoreCase) >= 0)?.ToGuid
+                                    ?? lookupMap.Groups?.FirstOrDefault(g => !string.IsNullOrWhiteSpace(g.InstanceGuid))?.InstanceGuid
+                                    ?? string.Empty;
+                            }
+
+                            if (string.IsNullOrWhiteSpace(targetGuid))
+                            {
+                                toolResults.Add(new LlmToolResult
+                                {
+                                    CallId = call.Id,
+                                    ToolName = toolName,
+                                    ResultJson = JsonSerializer.Serialize(new { ok = false, error = "No matching Grasshopper group, door, or component found.", map = lookupMap }),
+                                    IsError = true
+                                });
+                                continue;
+                            }
+
+                            ReportStage($"🧭 Focusing Grasshopper canvas object ({targetGuid})...");
+                            bool focused = navBridge.FocusCanvasObject(targetGuid, out string focusStatus, selectObj, zoomVal);
+                            if (focused) allNotes.Add(focusStatus);
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new { ok = focused, status = focusStatus, guid = targetGuid }),
+                                IsError = !focused
+                            });
+                        }
+                        else
+                        {
+                            ReportStage("🗺️ Mapping Grasshopper canvas groups, doors & components...");
+                            GhCanvasMapResult mapRes = navBridge.InspectCanvasNavigation(query);
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(mapRes),
+                                IsError = !mapRes.Ok
+                            });
+                        }
+                    }
                     else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolCaptureRhinoViewport, StringComparison.OrdinalIgnoreCase))
                     {
                         string? reqView = null;
@@ -1566,6 +1804,10 @@ namespace GhCopilot.Rhino.Host
                 "   - Use 'execute_rhino_ops' for clean primitives, simple transforms, layers, naming, colors, viewport operations, AND standalone local file authoring/loading ('export_to_3dm', 'import_3dm', 'save_python_script', 'save_gh_file', 'open_gh_file'). When the user asks to save/export locally without a full path, omit filePath or pass just a filename to save safely into %LOCALAPPDATA%\\BIMCommandCenter\\exports\\.\n" +
                 "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). Call 'lookup_rhino_api' before writing non-trivial RhinoCommon methods so signatures match the loaded Rhino version. In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), and print concise counts/diagnostics.\n" +
                 "   - Use 'save_live_script' whenever the user asks for a 'Live Script', reusable parametric .3dm assembly/frame with sliders, or edits parameters of an existing Live Script. Inside Live Script code, read values directly from pre-injected PARAMS dict / named parameter variables (never hardcode slider defaults) so sliders regenerate cleanly inside the .3dm.\n" +
+                "   - Use 'bake_grasshopper_to_rhino' to bake Grasshopper geometry into Rhino across 3 scopes ('selected', 'connected', 'document') with optional BIM discipline auto-layering or explicit target layer.\n" +
+                "   - Use 'cleanup_rhino_model' to audit (applyFixes=false) or clean (applyFixes=true) messy models (duplicates, micro-slivers, open Breps, Default-layer routing, empty layers).\n" +
+                "   - Use 'organize_grasshopper_canvas' to tidy & color-group the Grasshopper canvas ('group') or create editable workspace/lock zones ('zone' / 'lock') around selected GH nodes.\n" +
+                "   - Use 'navigate_grasshopper_canvas' to inspect the Canvas Map ('inspect' groups/doors/components) or jump/pan/zoom/focus a GH node, group, or door ('focus').\n" +
                 "4. CLOSED-LOOP TOPOLOGY + VISUAL SELF-VERIFICATION: Inspect returned created/modified/deleted counts, stdout, invalidGeometryCount/openBrepCount, AND the attached post-edit viewport render (or call 'capture_rhino_viewport' from Perspective/Top/Front). Visually confirm that the edit actually solved the problem (e.g. no protruding walls remain, cuts are clean). If anything looks wrong, rolled back, or left invalid/open geometry, diagnose why and fix it autonomously before finishing. Never stop mid-task expecting the user to type 'continue'." +
                 mcpHint + "\n" +
                 "5. FINISH CLEANLY: Once both topology and visual render look right, call 'finish_with_response' with a concise summary of what was inspected, modified, and verified (or 'ask_user_options' if a user decision is needed).";

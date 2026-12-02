@@ -107,11 +107,15 @@ namespace GhCopilot.Tests
         public void RhinoToolSchemaFactory_BuildsGeminiSafeSchemas_AndParsesOps()
         {
             List<LlmToolDeclaration> decls = RhinoToolSchemaFactory.BuildToolDeclarations();
-            Assert.Equal(10, decls.Count);
+            Assert.Equal(14, decls.Count);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectRhinoScene);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectRhinoSelection);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolRunRhinoPython);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolSaveLiveScript);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolBakeGrasshopperToRhino);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolCleanupRhinoModel);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolOrganizeGrasshopperCanvas);
+            Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolNavigateGrasshopperCanvas);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolCaptureRhinoViewport);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolInspectBimSyncState);
             Assert.Contains(decls, d => d.Name == RhinoToolSchemaFactory.ToolLookupRhinoApi);
