@@ -142,6 +142,10 @@ namespace GhCopilot.Gh.Host
                         callResult.Usage.DurationMs);
                     string viewSummary = RhinoViewportSnapshot.BuildDiffSummary(null, viewportContext);
                     Session.LastViewportVerification = viewSummary;
+                    if (ChatPromptBuilder.IsAdvisoryHowToPrompt(prompt) && !string.IsNullOrWhiteSpace(callResult.Text))
+                    {
+                        Session.PendingPlanSummary = callResult.Text;
+                    }
                     return FinishChat(user, new CopilotGenerationResponse
                     {
                         IsSuccess = true,
@@ -393,6 +397,25 @@ namespace GhCopilot.Gh.Host
                     ghBackupPath = autoBak;
                 }
 
+                string? zoneLayoutNote = null;
+                if (patch != null)
+                {
+                    GraphAutoLayout.PackPatchNodesInsideZone(patch, snapshot, out zoneLayoutNote);
+                }
+                else if (graph != null && snapshot.Zones != null && snapshot.Zones.Count > 0)
+                {
+                    CanvasZoneBounds? wsZone = snapshot.Zones.FirstOrDefault(z =>
+                        string.Equals(z.Kind, "workspace", StringComparison.OrdinalIgnoreCase));
+                    if (wsZone != null)
+                    {
+                        var existingInZone = snapshot.Nodes
+                            .Where(n => wsZone.ContainsPoint(n.X, n.Y))
+                            .Select(n => (n.X, n.Y))
+                            .ToList();
+                        GraphAutoLayout.ApplyZoneBoundedLayout(graph, wsZone, existingInZone, out zoneLayoutNote);
+                    }
+                }
+
                 _previousChatScope.Clear();
                 _previousChatScope.AddRange(Session.LastSpawnedNodeIds);
                 var scope = new List<Guid>(snapshot.SelectedInstanceGuids);
@@ -488,6 +511,21 @@ namespace GhCopilot.Gh.Host
                     repairNotes.Add($"Auto-repair {repairs}: {fix.Explanation}");
                 }
 
+                string solvedSummary = string.Empty;
+                string subGroupTitle = GraphAutoLayout.BuildSubGroupTitle(explanation, prompt);
+                solvedSummary = await UiThread.MutateActiveDocumentAsync(doc =>
+                {
+                    EnsureChatDocument(doc);
+                    if (transaction != null && transaction.AddedNodeIds.Count >= 2)
+                    {
+                        transaction.WrapAddedNodesInGroup(subGroupTitle);
+                    }
+                    return CanvasSerializer.SummarizeSolvedOutputs(
+                        doc,
+                        transaction?.AddedNodeIds ?? (IReadOnlyList<Guid>)scope,
+                        id => Session.GetNodeId(id));
+                }).ConfigureAwait(false);
+
                 if (captureAfterImage)
                 {
                     ReportStage("👁️ Capturing live Rhino viewport to verify rendered geometry...");
@@ -519,7 +557,11 @@ namespace GhCopilot.Gh.Host
                 result.Provider = settings.Provider;
                 result.ViewportImageBase64Png = afterViewport.ViewportImageBase64Png;
                 result.ViewportVerificationSummary = afterSummary;
-                result.Explanation = explanation + (repairNotes.Count > 0 ? "\n" + string.Join("\n", repairNotes) : "");
+                string extraNotes = string.Join("\n\n", new[] { solvedSummary, string.IsNullOrWhiteSpace(zoneLayoutNote) ? string.Empty : $"*({zoneLayoutNote})*" }
+                    .Where(s => !string.IsNullOrWhiteSpace(s)));
+                result.Explanation = explanation
+                    + (string.IsNullOrWhiteSpace(extraNotes) ? string.Empty : "\n\n" + extraNotes)
+                    + (repairNotes.Count > 0 ? "\n" + string.Join("\n", repairNotes) : "");
                 result.StatusLine = $"Preview ready on canvas; Accept, Reject, or text a follow-up edit. Auto-repair attempts: {repairs}/3.";
                 if (state.MissingInputs.Count > 0 || state.InvalidInputs.Count > 0) result.Explanation += "\n" + InputResponse(state).StatusLine;
                 if (repairs == 3 && state.RuntimeMessages.Any(m => m.StartsWith("[Error]", StringComparison.Ordinal)))

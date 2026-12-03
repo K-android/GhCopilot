@@ -41,7 +41,11 @@ namespace GhCopilot.Gh
         private void OnCanvasCreated(GH_Canvas canvas)
         {
             Instances.CanvasCreated -= OnCanvasCreated;
-            RhinoApp.InvokeOnUiThread((Action)AttachMenuToEditor);
+            RhinoApp.InvokeOnUiThread((Action)(() =>
+            {
+                Canvas.WorkspaceZoneOverlay.Attach(canvas);
+                AttachMenuToEditor();
+            }));
         }
 
         private void AttachMenuToEditor()
@@ -215,6 +219,28 @@ namespace GhCopilot.Gh
                     Eto.Forms.MessageBoxType.Information);
             };
 
+            var createZoneItem = new ToolStripMenuItem("Create Workspace Zone (Selected)");
+            createZoneItem.Click += (_, _) =>
+            {
+                if (_bridge is null) return;
+                var res = _bridge.CreateCanvasZoneOrLock("zone", string.Empty);
+                if (!res.Ok)
+                {
+                    Eto.Forms.MessageBox.Show(res.Summary, PluginConstants.ProductName, Eto.Forms.MessageBoxType.Warning);
+                }
+            };
+
+            var createLockItem = new ToolStripMenuItem("Create Lock Zone (Selected)");
+            createLockItem.Click += (_, _) =>
+            {
+                if (_bridge is null) return;
+                var res = _bridge.CreateCanvasZoneOrLock("lock", string.Empty);
+                if (!res.Ok)
+                {
+                    Eto.Forms.MessageBox.Show(res.Summary, PluginConstants.ProductName, Eto.Forms.MessageBoxType.Warning);
+                }
+            };
+
             var dumpIndexItem = new ToolStripMenuItem("Debug: Dump Index to JSON");
             dumpIndexItem.Click += (_, _) =>
             {
@@ -254,6 +280,8 @@ namespace GhCopilot.Gh
             rootMenu.DropDownItems.Add(testGeminiItem);
             rootMenu.DropDownItems.Add(explainSelectionItem);
             rootMenu.DropDownItems.Add(fixSelectionItem);
+            rootMenu.DropDownItems.Add(createZoneItem);
+            rootMenu.DropDownItems.Add(createLockItem);
             rootMenu.DropDownItems.Add(saveRecipeItem);
             rootMenu.DropDownItems.Add(dumpIndexItem);
             rootMenu.DropDownItems.Add(infoItem);

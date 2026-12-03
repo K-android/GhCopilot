@@ -779,6 +779,102 @@ namespace GhCopilot.Tests
             Assert.True(allowed.IsAllowed, string.Join("; ", allowed.BlockedReasons));
         }
 
+        [Fact]
+        public void CanvasSnapshot_IncludesLiveOutputSamples_InPromptAndCompactGraph()
+        {
+            var snapshot = new CanvasSnapshot
+            {
+                Zones = new List<CanvasZoneBounds>
+                {
+                    new CanvasZoneBounds { Name = "Workspace 1", Kind = "workspace", X = 100, Y = 100, Width = 360, Height = 260 }
+                },
+                Nodes = new List<CanvasNodeSnapshot>
+                {
+                    new CanvasNodeSnapshot
+                    {
+                        Id = "n57",
+                        InstanceGuid = Guid.NewGuid(),
+                        ShortId = "crv_len",
+                        Name = "Length",
+                        X = 240,
+                        Y = 180,
+                        OutputSamples = new List<CanvasOutputSample>
+                        {
+                            new CanvasOutputSample
+                            {
+                                Param = "L",
+                                Branches = 1,
+                                Count = 9,
+                                Summary = "9 numbers: smallest=[73.88, 144.42, 649.85], range=[73.88..13092]"
+                            }
+                        }
+                    }
+                }
+            };
+
+            string promptText = snapshot.FormatForPrompt(includeNonSelectedContext: true);
+            Assert.Contains("[live] L: 9 numbers: smallest=[73.88, 144.42, 649.85], range=[73.88..13092]", promptText, StringComparison.Ordinal);
+
+            string convPayload = ChatPromptBuilder.BuildConversationalPayload(new ChatSession(), snapshot, "how do I filter tiny curves?");
+            Assert.Contains("9 numbers: smallest=[73.88, 144.42, 649.85]", convPayload, StringComparison.Ordinal);
+            Assert.Contains("\"liveData\"", convPayload, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void GraphAutoLayout_ZoneBoundedAndPatchPacking_StayInsideWorkspaceBounds()
+        {
+            var zone = new CanvasZoneBounds
+            {
+                Name = "Workspace 1",
+                Kind = "workspace",
+                X = 100f,
+                Y = 100f,
+                Width = 340f,
+                Height = 250f
+            };
+            var snapshot = new CanvasSnapshot
+            {
+                Zones = new List<CanvasZoneBounds> { zone },
+                Nodes = new List<CanvasNodeSnapshot>
+                {
+                    new CanvasNodeSnapshot { Id = "n55", X = 180f, Y = 220f },
+                    new CanvasNodeSnapshot { Id = "n57", X = 230f, Y = 175f }
+                }
+            };
+
+            var patch = new GraphPatch
+            {
+                Explanation = "Added Filter tiny curves inside Workspace 1.",
+                Ops = new List<GraphPatchOp>
+                {
+                    new GraphPatchOp { Op = "add_node", Node = new NodeSpec { Id = "n58", Ref = "slider", X = 0f, Y = 0f } },
+                    new GraphPatchOp { Op = "add_node", Node = new NodeSpec { Id = "n59", Ref = "gt", X = 0f, Y = 0f } },
+                    new GraphPatchOp { Op = "add_node", Node = new NodeSpec { Id = "n60", Ref = "cull", X = 900f, Y = 900f } },
+                    new GraphPatchOp { Op = "wire", Wire = new WireSpec { FromNode = "n58", FromParam = "N", ToNode = "n59", ToParam = "B" } },
+                    new GraphPatchOp { Op = "wire", Wire = new WireSpec { FromNode = "n59", FromParam = ">", ToNode = "n60", ToParam = "P" } }
+                }
+            };
+
+            GraphAutoLayout.PackPatchNodesInsideZone(patch, snapshot, out string? note);
+            foreach (GraphPatchOp op in patch.Ops.Where(o => o.Op == "add_node"))
+            {
+                Assert.True(zone.ContainsPoint(op.Node!.X, op.Node.Y), $"Expected node {op.Node.Id} ({op.Node.X},{op.Node.Y}) inside Workspace 1.");
+            }
+            Assert.Equal("Filter tiny curves", GraphAutoLayout.BuildSubGroupTitle("Added Filter tiny curves: removes short outliers.", "yes please"));
+        }
+
+        [Fact]
+        public void ChatPromptBuilder_IsAdvisoryHowToPrompt_DistinguishesAdviceFromExecution()
+        {
+            Assert.True(ChatPromptBuilder.IsAdvisoryHowToPrompt("in this workspace, there are tiny curves how do i sort this out?"));
+            Assert.True(ChatPromptBuilder.IsAdvisoryHowToPrompt("how should I filter small curves in Grasshopper?"));
+            Assert.True(ChatPromptBuilder.IsConversationalOnlyPrompt("in this workspace, there are tiny curves how do i sort this out?"));
+
+            Assert.False(ChatPromptBuilder.IsAdvisoryHowToPrompt("yes please"));
+            Assert.False(ChatPromptBuilder.IsAdvisoryHowToPrompt("add larger than and cull pattern"));
+            Assert.False(ChatPromptBuilder.IsAdvisoryHowToPrompt("create a parametric diagrid tower"));
+        }
+
         private static void AssertNoEmptyObjectProperties(JsonElement el)
         {
             if (el.ValueKind == JsonValueKind.Object)

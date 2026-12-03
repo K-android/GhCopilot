@@ -186,11 +186,28 @@ namespace GhCopilot.Rhino.Host
 
             if (requestedModeNorm == "preview_accept" || requestedModeNorm == "preview_reject")
             {
+                bool isReject = requestedModeNorm == "preview_reject";
+                if (CopilotHostRegistry.GrasshopperBridge is IGrasshopperHostBridge ghPreview && ghPreview.HasActivePreview)
+                {
+                    bool ghDone = isReject ? ghPreview.RejectActivePreview() : ghPreview.AcceptActivePreview();
+                    string ghMsg = ghDone
+                        ? (isReject ? "Undid Grasshopper changes." : "Accepted Grasshopper changes.")
+                        : "No active Grasshopper preview to update.";
+                    return new HeadlessPromptResponse
+                    {
+                        Status = ghDone ? "ok" : "error",
+                        Summary = ghMsg,
+                        Explanation = ghMsg,
+                        Host = "Grasshopper",
+                        HasDiffPreview = false
+                    };
+                }
+
                 if (CopilotHostRegistry.RhinoBridge is RhinoHostBridge diffRhino)
                 {
-                    string msg = requestedModeNorm == "preview_accept"
-                        ? diffRhino.AcceptDiffPreview()
-                        : diffRhino.RejectDiffPreview();
+                    string msg = isReject
+                        ? diffRhino.RejectDiffPreview()
+                        : diffRhino.AcceptDiffPreview();
                     return new HeadlessPromptResponse
                     {
                         Status = "ok",

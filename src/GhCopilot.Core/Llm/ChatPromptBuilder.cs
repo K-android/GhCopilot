@@ -51,6 +51,14 @@ namespace GhCopilot.Core.Llm
             @"^(?:what|how\s+many|which|where|describe|tell\s+me|who|why)\b",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        private static readonly Regex AdvisoryHowToRegex = new Regex(
+            @"(?:^|\b)(?:how\s+(?:do|can|should|would)\s+i|how\s+to\b|what(?:'s|\s+is)\s+the\s+best\s+way\s+to|can\s+you\s+(?:suggest|advise|tell\s+me)\s+how)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex ExplicitApplyDirectiveRegex = new Regex(
+            @"\b(?:add\s+it|build\s+it|apply\s+it|do\s+it|go\s+ahead|create\s+it|place\s+it|make\s+it\s+now|yes\s+please)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         private static readonly Regex WholeCanvasRegex = new Regex(
             @"(?i)\b(?:whole|entire|full|existing|current|open)\s+(?:file|canvas|definition|graph|document|script)\b|\binspect\s+(?:this|the|my)?\s*(?:file|canvas|definition|graph|document|it)\b",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -484,7 +492,13 @@ namespace GhCopilot.Core.Llm
             {
                 nodes = snapshot.Nodes.Select(node => new
                 {
-                    id = nodeIds[node], type = node.ShortId, name = node.Name, settings = node.Settings,
+                    id = nodeIds[node],
+                    type = node.ShortId,
+                    name = node.Name,
+                    settings = node.Settings,
+                    liveData = (node.OutputSamples != null && node.OutputSamples.Count > 0)
+                        ? node.OutputSamples.Select(s => new { param = s.Param, branches = s.Branches, count = s.Count, summary = s.Summary }).ToList()
+                        : null,
                     inputs = node.Inputs.Select(p => new { name = p.Name, type = p.TypeName, access = p.Access, optional = p.Optional }),
                     outputs = node.Outputs.Select(p => new { name = p.Name, type = p.TypeName, access = p.Access, optional = p.Optional })
                 }),
@@ -494,11 +508,25 @@ namespace GhCopilot.Core.Llm
             return (json, nodeIds);
         }
 
+        public static bool IsAdvisoryHowToPrompt(string? prompt)
+        {
+            if (string.IsNullOrWhiteSpace(prompt)) return false;
+            string trimmed = prompt!.Trim();
+            if (ExactApprovalPhrases.Contains(trimmed) || ApprovalPhraseRegex.IsMatch(trimmed)) return false;
+            if (ExplicitApplyDirectiveRegex.IsMatch(trimmed)) return false;
+            return AdvisoryHowToRegex.IsMatch(trimmed);
+        }
+
         public static bool IsConversationalOnlyPrompt(string? prompt)
         {
             if (string.IsNullOrWhiteSpace(prompt))
             {
                 return false;
+            }
+
+            if (IsAdvisoryHowToPrompt(prompt))
+            {
+                return true;
             }
 
             string normalized = prompt!.Trim().TrimEnd('.', '?', '!', ',', '~', ' ');
@@ -543,6 +571,12 @@ namespace GhCopilot.Core.Llm
                 The user sent a conversational message or general question (not a request to modify the Grasshopper canvas or Rhino scene).
                 Reply directly, naturally, and concisely in plain text or clean Markdown (1-3 short sentences or up to 4-5 tight '-' bullet points with **bold** key terms; without returning JSON graphs, filler, or preambles). Only give a long, detailed walkthrough if the user explicitly asks for detail or probes further.
                 If ACTIVE CANVAS CONTEXT or RHINO VIEWPORT & SCENE CONTEXT is present, use those live details to answer questions about the open Grasshopper definition, Rhino viewport camera, visible layers, or scene objects.
+                ADVISORY-FIRST COACHING FOR "HOW DO I..." QUESTIONS:
+                - When ACTIVE CANVAS CONTEXT includes `liveData` (solved VolatileData numbers, curve/brep counts, booleans) and the user asks how to sort, filter, fix, or connect nodes:
+                  1. Reference existing nodes clearly by Name (`id`) such as `Length (n5)` or `Join Curves (n3)`.
+                  2. Cite exact measured `liveData` values from the open canvas (e.g., tiny curve outliers vs main curve range) so the advice is grounded in their actual model.
+                  3. Give a crisp 2-4 bullet component wiring recipe using native or installed plugin components.
+                  4. End with one clear offer line to add/apply it inside their workspace zone and ask for any key threshold (e.g., "Want me to add this inside **Workspace 1** for you—and if so, what minimum threshold should I use?").
                 If they ask what you can do, briefly summarize that you can directly create and edit Rhino 8/9 geometry, layers, colors, visibility, and viewports, inspect open Rhino/Grasshopper 1 & 2 scenes, build parametric Grasshopper definitions using native components, installed plugins, and Rhino.Inside.Revit ("Revit>*"), explain/fix components, and write Python 3 scripts when custom math is needed.
                 """;
         }

@@ -26,7 +26,8 @@ namespace GhCopilot.Gh.Canvas
             out List<string> warnings,
             IReadOnlyList<Guid>? replacedOriginalGuids = null,
             CanvasSnapshot? selectionSnapshot = null,
-            bool preserveExternalWiresOnFix = false)
+            bool preserveExternalWiresOnFix = false,
+            string? groupTitle = null)
         {
             if (doc is null) throw new ArgumentNullException(nameof(doc));
             if (spec is null) throw new ArgumentNullException(nameof(spec));
@@ -132,8 +133,9 @@ namespace GhCopilot.Gh.Canvas
 
             var group = new GH_Group();
             group.CreateAttributes();
-            group.NickName = $"[Preview] {PluginConstants.ProductName}";
-            group.Colour = GroupPreview.PreviewColour;
+            bool hasCustomTitle = !string.IsNullOrWhiteSpace(groupTitle);
+            group.NickName = hasCustomTitle ? groupTitle!.Trim() : $"[Preview] {PluginConstants.ProductName}";
+            group.Colour = hasCustomTitle ? Color.FromArgb(140, 59, 130, 246) : GroupPreview.PreviewColour;
             group.Border = GH_GroupBorder.Box;
             doc.AddObject(group, false);
 

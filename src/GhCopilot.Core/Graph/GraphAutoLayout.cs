@@ -197,5 +197,180 @@ namespace GhCopilot.Core.Graph
 
             return count > 0 ? sum / count : node.Y;
         }
+
+        public static bool ApplyZoneBoundedLayout(
+            GraphSpec spec,
+            CanvasZoneBounds zone,
+            IReadOnlyList<(float X, float Y)>? existingNodes,
+            out string? note)
+        {
+            note = null;
+            if (spec is null) throw new ArgumentNullException(nameof(spec));
+            if (zone is null || zone.Width <= 20f || zone.Height <= 20f || spec.Nodes.Count == 0)
+            {
+                return false;
+            }
+
+            float minX = zone.X + 26f;
+            float maxX = Math.Max(minX, zone.X + zone.Width - 26f);
+            float minY = zone.Y + 30f;
+            float maxY = Math.Max(minY, zone.Y + zone.Height - 24f);
+            float availW = Math.Max(40f, maxX - minX);
+            float availH = Math.Max(30f, maxY - minY);
+
+            // Pick a clean free anchor inside the zone (preferring above/right of existing nodes if room exists)
+            float anchorX = minX;
+            float anchorY = minY;
+            if (existingNodes != null && existingNodes.Count > 0)
+            {
+                float maxExistingY = existingNodes.Max(p => p.Y);
+                float minExistingY = existingNodes.Min(p => p.Y);
+                float maxExistingX = existingNodes.Max(p => p.X);
+
+                if (minExistingY - minY >= 72f)
+                {
+                    anchorX = Math.Min(maxX - 40f, existingNodes.Min(p => p.X) + 90f);
+                    anchorY = minY;
+                }
+                else if (maxY - maxExistingY >= 72f)
+                {
+                    anchorX = Math.Min(maxX - 40f, existingNodes.Min(p => p.X) + 40f);
+                    anchorY = maxExistingY + 56f;
+                }
+                else if (maxX - maxExistingX >= 110f)
+                {
+                    anchorX = maxExistingX + 95f;
+                    anchorY = minY;
+                }
+            }
+
+            // Compute topological layer count to decide whether full 220x95 spacing fits inside zone
+            ApplyLayeredLayout(spec, anchorX, anchorY, 220f, 95f);
+            float fullMaxX = spec.Nodes.Max(n => n.X);
+            float fullMaxY = spec.Nodes.Max(n => n.Y);
+            bool overflowsWithFull = fullMaxX > maxX || fullMaxY > maxY;
+
+            if (overflowsWithFull)
+            {
+                int distinctCols = Math.Max(1, spec.Nodes.Select(n => (int)Math.Round((n.X - anchorX) / 220f)).Distinct().Count());
+                int distinctRows = Math.Max(1, spec.Nodes.Select(n => (int)Math.Round((n.Y - anchorY) / 95f)).Distinct().Count());
+
+                float remainW = Math.Max(40f, maxX - anchorX);
+                float remainH = Math.Max(30f, maxY - anchorY);
+                float compactCol = distinctCols <= 1 ? 110f : Math.Max(78f, Math.Min(135f, remainW / Math.Max(1, distinctCols - 1)));
+                float compactRow = distinctRows <= 1 ? 52f : Math.Max(42f, Math.Min(64f, remainH / Math.Max(1, distinctRows - 1)));
+
+                // Reset back cleanly around anchorX/anchorY with compact steps
+                ApplyLayeredLayout(spec, anchorX, anchorY, compactCol, compactRow);
+                note = $"Auto-tidy skipped because it would require enlarging '{zone.Name}'; components are placed compactly inside its bounds.";
+            }
+
+            foreach (NodeSpec n in spec.Nodes)
+            {
+                if (n.X < minX) n.X = minX;
+                if (n.X > maxX) n.X = maxX;
+                if (n.Y < minY) n.Y = minY;
+                if (n.Y > maxY) n.Y = maxY;
+            }
+
+            return true;
+        }
+
+        public static void PackPatchNodesInsideZone(
+            GraphPatch patch,
+            CanvasSnapshot snapshot,
+            out string? note)
+        {
+            note = null;
+            if (patch?.Ops == null || patch.Ops.Count == 0 || snapshot?.Zones == null || snapshot.Zones.Count == 0)
+            {
+                return;
+            }
+
+            CanvasZoneBounds? wsZone = snapshot.Zones.FirstOrDefault(z =>
+                string.Equals(z.Kind, "workspace", StringComparison.OrdinalIgnoreCase));
+            if (wsZone == null || wsZone.Width <= 20f || wsZone.Height <= 20f)
+            {
+                return;
+            }
+
+            var addedNodes = patch.Ops
+                .Where(op => op != null && string.Equals(op.Op, "add_node", StringComparison.Ordinal) && op.Node != null)
+                .Select(op => op!.Node!)
+                .ToList();
+            if (addedNodes.Count == 0)
+            {
+                return;
+            }
+
+            var addedIds = new HashSet<string>(addedNodes.Select(n => n.Id), StringComparer.Ordinal);
+            var miniSpec = new GraphSpec();
+            foreach (NodeSpec n in addedNodes)
+            {
+                miniSpec.Nodes.Add(n);
+            }
+            foreach (GraphPatchOp op in patch.Ops)
+            {
+                if (op != null && string.Equals(op.Op, "wire", StringComparison.Ordinal) && op.Wire != null &&
+                    addedIds.Contains(op.Wire.FromNode) && addedIds.Contains(op.Wire.ToNode))
+                {
+                    miniSpec.Wires.Add(op.Wire);
+                }
+            }
+
+            var existingInZone = (snapshot.Nodes ?? new List<CanvasNodeSnapshot>())
+                .Where(n => wsZone.ContainsPoint(n.X, n.Y))
+                .Select(n => (n.X, n.Y))
+                .ToList();
+
+            ApplyZoneBoundedLayout(miniSpec, wsZone, existingInZone, out note);
+        }
+
+        public static string BuildSubGroupTitle(string? explanation, string? userPrompt)
+        {
+            string source = !string.IsNullOrWhiteSpace(explanation) ? explanation! : (userPrompt ?? string.Empty);
+            string firstLine = source
+                .Replace("\r", "\n")
+                .Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                .FirstOrDefault() ?? string.Empty;
+
+            firstLine = firstLine.Replace("**", string.Empty).Replace("`", string.Empty).Trim();
+            string[] stripPrefixes =
+            {
+                "Added ", "Created ", "Built ", "Wired ", "Inserted ", "I added ", "I have added ",
+                "I created ", "I built ", "Here is ", "This adds ", "This creates "
+            };
+            foreach (string p in stripPrefixes)
+            {
+                if (firstLine.StartsWith(p, StringComparison.OrdinalIgnoreCase))
+                {
+                    firstLine = firstLine.Substring(p.Length).Trim();
+                    break;
+                }
+            }
+
+            int punct = firstLine.IndexOfAny(new[] { ':', '.', ';', '\u2014' });
+            if (punct > 3 && punct < 42)
+            {
+                firstLine = firstLine.Substring(0, punct).Trim();
+            }
+
+            string[] words = firstLine
+                .Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)
+                .Take(4)
+                .ToArray();
+            if (words.Length == 0)
+            {
+                return "Mantis Feature";
+            }
+
+            string joined = string.Join(" ", words).Trim(',', '.', ':', ';', '-');
+            if (joined.Length > 34)
+            {
+                joined = joined.Substring(0, 34).Trim();
+            }
+
+            return string.IsNullOrWhiteSpace(joined) ? "Mantis Feature" : joined;
+        }
     }
 }

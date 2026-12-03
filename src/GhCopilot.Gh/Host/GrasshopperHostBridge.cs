@@ -759,19 +759,52 @@ namespace GhCopilot.Gh.Host
         public GhOrganizeResult CreateCanvasZoneOrLock(string kind, string name)
         {
             bool isLock = string.Equals((kind ?? string.Empty).Trim(), "lock", StringComparison.OrdinalIgnoreCase);
-            string cleanName = string.IsNullOrWhiteSpace(name)
-                ? (isLock ? "Protected Region" : "Workspace")
-                : name!.Trim();
-            string tag = isLock ? $"[LOCK] {cleanName}" : $"[ZONE] {cleanName}";
+            string requestedName = (name ?? string.Empty).Trim();
             var result = new GhOrganizeResult();
             string uiErr = string.Empty;
 
             UiThread.MutateActiveDocument(
                 doc =>
                 {
+                    string tag;
+                    if (isLock)
+                    {
+                        string lockLabel = string.IsNullOrWhiteSpace(requestedName) ? "Protected Region" : requestedName;
+                        tag = $"[LOCK] {lockLabel}";
+                    }
+                    else if (!string.IsNullOrWhiteSpace(requestedName) &&
+                             !string.Equals(requestedName, "Workspace", StringComparison.OrdinalIgnoreCase))
+                    {
+                        tag = requestedName.StartsWith("Workspace", StringComparison.OrdinalIgnoreCase) ||
+                              requestedName.StartsWith("[ZONE]", StringComparison.OrdinalIgnoreCase)
+                            ? requestedName
+                            : $"Workspace {requestedName}";
+                    }
+                    else
+                    {
+                        int existingZones = doc.Objects.OfType<GH_Group>().Count(g =>
+                        {
+                            string n = (g?.NickName ?? string.Empty).Trim();
+                            return n.StartsWith("Workspace", StringComparison.OrdinalIgnoreCase) ||
+                                   n.StartsWith("[ZONE]", StringComparison.OrdinalIgnoreCase) ||
+                                   n.StartsWith("[WORKSPACE]", StringComparison.OrdinalIgnoreCase);
+                        });
+                        tag = $"Workspace {existingZones + 1}";
+                    }
+
                     var selected = doc.SelectedObjects()
                         .Where(o => o != null && !(o is GH_Group))
                         .ToList();
+                    if (selected.Count == 0)
+                    {
+                        var vis = Instances.ActiveCanvas?.Viewport?.VisibleRegion ?? System.Drawing.RectangleF.Empty;
+                        if (!vis.IsEmpty)
+                        {
+                            selected = doc.Objects
+                                .Where(o => o != null && !(o is GH_Group) && o.Attributes != null && vis.IntersectsWith(o.Attributes.Bounds))
+                                .ToList();
+                        }
+                    }
                     if (selected.Count == 0)
                     {
                         uiErr = $"Select at least one component on the Grasshopper canvas to wrap in {tag}.";
@@ -783,8 +816,8 @@ namespace GhCopilot.Gh.Host
                     grp.NickName = tag;
                     grp.Border = GH_GroupBorder.Box;
                     grp.Colour = isLock
-                        ? System.Drawing.Color.FromArgb(115, 239, 68, 68)
-                        : System.Drawing.Color.FromArgb(95, 20, 184, 166);
+                        ? System.Drawing.Color.FromArgb(60, 239, 68, 68)
+                        : System.Drawing.Color.FromArgb(36, 59, 130, 246);
                     doc.AddObject(grp, false);
                     doc.UndoUtil.RecordAddObjectEvent($"Mantis Create {tag}", grp);
 

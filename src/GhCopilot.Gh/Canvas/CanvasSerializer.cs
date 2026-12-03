@@ -1,12 +1,15 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using System.Text;
 using GhCopilot.Core.Graph;
 using GhCopilot.Core.Index;
 using GhCopilot.Core.Settings;
 using Grasshopper.GUI.Base;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Special;
+using Grasshopper.Kernel.Types;
 
 namespace GhCopilot.Gh.Canvas
 {
@@ -44,7 +47,8 @@ namespace GhCopilot.Gh.Canvas
                     bool isLockGrp = nick.StartsWith("[LOCK]", StringComparison.OrdinalIgnoreCase) ||
                                      nick.StartsWith("[LOCKED]", StringComparison.OrdinalIgnoreCase);
                     bool isZoneGrp = nick.StartsWith("[ZONE]", StringComparison.OrdinalIgnoreCase) ||
-                                     nick.StartsWith("[WORKSPACE]", StringComparison.OrdinalIgnoreCase);
+                                     nick.StartsWith("[WORKSPACE]", StringComparison.OrdinalIgnoreCase) ||
+                                     nick.StartsWith("Workspace", StringComparison.OrdinalIgnoreCase);
                     if (!isLockGrp && !isZoneGrp) continue;
 
                     if (isLockGrp && grp.ObjectIDs != null)
@@ -174,7 +178,8 @@ namespace GhCopilot.Gh.Canvas
                     LockReason = lockedGroupMemberGuids.Contains(obj.InstanceGuid) ? "Inside [LOCK] group" : (obj is IGH_ActiveObject aChk && aChk.Locked ? "Component Locked" : null),
                     Settings = ExtractNodeSettings(obj),
                     Inputs = ExtractParamRecords(obj, isInput: true),
-                    Outputs = ExtractParamRecords(obj, isInput: false)
+                    Outputs = ExtractParamRecords(obj, isInput: false),
+                    OutputSamples = ExtractOutputSamples(obj)
                 };
 
                 if (obj is IGH_ActiveObject activeObj)
@@ -477,6 +482,165 @@ namespace GhCopilot.Gh.Canvas
         private static IGH_DocumentObject GetTopLevelOwner(IGH_Param param)
         {
             return param.Attributes?.GetTopLevel?.DocObject ?? param;
+        }
+
+        private static List<CanvasOutputSample> ExtractOutputSamples(IGH_DocumentObject obj)
+        {
+            var samples = new List<CanvasOutputSample>();
+            try
+            {
+                foreach (IGH_Param p in GetOutputParams(obj).Take(4))
+                {
+                    if (p?.VolatileData == null) continue;
+                    int count = p.VolatileDataCount;
+                    int branches = p.VolatileData.PathCount;
+                    if (count <= 0 && branches <= 0) continue;
+
+                    string paramLabel = string.IsNullOrWhiteSpace(p.NickName) ? (p.Name ?? "out") : p.NickName;
+                    string summary;
+                    if (count <= 0)
+                    {
+                        summary = "0 items";
+                    }
+                    else
+                    {
+                        var numbers = new List<double>();
+                        int boolTrue = 0, boolFalse = 0;
+                        int curveClosed = 0, curveOpen = 0;
+                        var curveLens = new List<double>();
+                        int brepSolid = 0, brepOpen = 0;
+                        var textSnippets = new List<string>();
+                        string firstTypeName = string.Empty;
+                        int nonNull = 0;
+
+                        foreach (IGH_Goo? goo in p.VolatileData.AllData(true))
+                        {
+                            if (goo == null) continue;
+                            nonNull++;
+                            if (nonNull > 200) break;
+                            if (string.IsNullOrEmpty(firstTypeName)) firstTypeName = goo.TypeName ?? "item";
+
+                            if ((goo is GH_Number || goo is GH_Integer) && GH_Convert.ToDouble(goo, out double dv, GH_Conversion.Both))
+                            {
+                                numbers.Add(dv);
+                            }
+                            else if (goo is GH_Boolean gb)
+                            {
+                                if (gb.Value) boolTrue++;
+                                else boolFalse++;
+                            }
+                            else if (goo is GH_Curve gc && gc.Value != null)
+                            {
+                                if (gc.Value.IsClosed) curveClosed++;
+                                else curveOpen++;
+                                if (curveLens.Count < 12)
+                                {
+                                    curveLens.Add(gc.Value.GetLength());
+                                }
+                            }
+                            else if (goo is GH_Brep gbr && gbr.Value != null)
+                            {
+                                if (gbr.Value.IsSolid) brepSolid++;
+                                else brepOpen++;
+                            }
+                            else if (textSnippets.Count < 3)
+                            {
+                                string s = (goo.ToString() ?? string.Empty).Replace("\r", " ").Replace("\n", " ").Trim();
+                                if (s.Length > 42) s = s.Substring(0, 41) + "…";
+                                if (!string.IsNullOrEmpty(s)) textSnippets.Add(s);
+                            }
+                        }
+
+                        if (numbers.Count > 0 && numbers.Count == nonNull)
+                        {
+                            numbers.Sort();
+                            if (count <= 6)
+                            {
+                                summary = $"{count} numbers: [{string.Join(", ", numbers.Select(v => v.ToString("0.##", CultureInfo.InvariantCulture)))}]";
+                            }
+                            else
+                            {
+                                string smallest3 = string.Join(", ", numbers.Take(3).Select(v => v.ToString("0.##", CultureInfo.InvariantCulture)));
+                                string minStr = numbers[0].ToString("0.##", CultureInfo.InvariantCulture);
+                                string maxStr = numbers[numbers.Count - 1].ToString("0.##", CultureInfo.InvariantCulture);
+                                summary = $"{count} numbers: smallest=[{smallest3}], range=[{minStr}..{maxStr}]";
+                            }
+                        }
+                        else if ((boolTrue + boolFalse) > 0 && (boolTrue + boolFalse) == nonNull)
+                        {
+                            summary = $"{count} booleans ({boolTrue} True, {boolFalse} False)";
+                        }
+                        else if ((curveClosed + curveOpen) > 0 && (curveClosed + curveOpen) == nonNull)
+                        {
+                            curveLens.Sort();
+                            string lenHint = curveLens.Count > 0
+                                ? $", lengths=[{string.Join(", ", curveLens.Take(4).Select(v => v.ToString("0.##", CultureInfo.InvariantCulture)))}..{curveLens[curveLens.Count - 1].ToString("0.##", CultureInfo.InvariantCulture)}]"
+                                : string.Empty;
+                            summary = $"{count} curves ({curveClosed} closed, {curveOpen} open){lenHint}";
+                        }
+                        else if ((brepSolid + brepOpen) > 0 && (brepSolid + brepOpen) == nonNull)
+                        {
+                            summary = $"{count} breps ({brepSolid} solid, {brepOpen} open)";
+                        }
+                        else
+                        {
+                            string kind = string.IsNullOrWhiteSpace(firstTypeName) ? "item" : firstTypeName;
+                            string preview = textSnippets.Count > 0 ? ": [" + string.Join(", ", textSnippets) + "]" : string.Empty;
+                            summary = $"{count} {kind}(s){preview}";
+                        }
+
+                        if (branches > 1)
+                        {
+                            summary += $" in {branches} branches";
+                        }
+                    }
+
+                    if (summary.Length > 150) summary = summary.Substring(0, 149) + "…";
+                    samples.Add(new CanvasOutputSample
+                    {
+                        Param = paramLabel,
+                        Branches = branches,
+                        Count = count,
+                        Summary = summary
+                    });
+                }
+            }
+            catch { }
+            return samples;
+        }
+
+        public static string SummarizeSolvedOutputs(
+            GH_Document doc,
+            IReadOnlyList<Guid>? nodeGuids,
+            Func<Guid, string>? idFormatter = null)
+        {
+            if (doc is null || nodeGuids is null || nodeGuids.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            var lines = new List<string>();
+            foreach (Guid gid in nodeGuids)
+            {
+                if (lines.Count >= 6) break;
+                IGH_DocumentObject? obj = doc.FindObject(gid, false);
+                if (obj == null || obj is GH_Group) continue;
+
+                List<CanvasOutputSample> outs = ExtractOutputSamples(obj);
+                if (outs.Count == 0) continue;
+
+                CanvasOutputSample mainOut = outs[outs.Count - 1];
+                string shortId = idFormatter != null ? idFormatter(gid) : string.Empty;
+                string disp = !string.IsNullOrWhiteSpace(obj.NickName) && !string.Equals(obj.NickName, obj.Name, StringComparison.OrdinalIgnoreCase)
+                    ? obj.NickName
+                    : (obj.Name ?? "Component");
+                string tag = string.IsNullOrWhiteSpace(shortId) ? disp : $"{disp} ({shortId})";
+                lines.Add($"- **{tag}**: {mainOut.Summary}");
+            }
+
+            return lines.Count > 0
+                ? "**Verified solved outputs:**\n" + string.Join("\n", lines)
+                : string.Empty;
         }
     }
 }

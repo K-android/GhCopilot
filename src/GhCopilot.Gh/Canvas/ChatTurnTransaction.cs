@@ -276,6 +276,42 @@ namespace GhCopilot.Gh.Canvas
             finally { _busy = false; }
         }
 
+        /// <summary>
+        /// Wraps the newly added nodes from this turn into a cleanly titled sub-group journaled in Undo.
+        /// </summary>
+        public void WrapAddedNodesInGroup(string title)
+        {
+            if (string.IsNullOrWhiteSpace(title)) return;
+            Enter();
+            try
+            {
+                RefreshAdded();
+                if (_addedNodeIds.Count < 2) return;
+
+                var grp = new GH_Group();
+                var edit = new Edit(Document, grp, false, true);
+                _edits.Add(edit);
+                grp.CreateAttributes();
+                grp.NickName = title.Trim();
+                grp.Border = GH_GroupBorder.Box;
+                grp.Colour = Color.FromArgb(135, 59, 130, 246);
+                if (Document.AddObject(grp, false))
+                {
+                    foreach (Guid nodeId in _addedNodeIds)
+                    {
+                        grp.AddObject(nodeId);
+                    }
+                    grp.ExpireCaches();
+                    edit.Seal(Document);
+                    Instances.ActiveCanvas?.Invalidate();
+                }
+            }
+            finally
+            {
+                _busy = false;
+            }
+        }
+
         /// <summary>Keep the visible preview and publish its entire journal as one undo step.</summary>
         public void Accept()
         {

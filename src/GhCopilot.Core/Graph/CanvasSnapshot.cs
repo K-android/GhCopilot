@@ -17,6 +17,21 @@ namespace GhCopilot.Core.Graph
         public string Message { get; set; } = string.Empty;
     }
 
+    public sealed class CanvasOutputSample
+    {
+        [JsonPropertyName("param")]
+        public string Param { get; set; } = string.Empty;
+
+        [JsonPropertyName("branches")]
+        public int Branches { get; set; }
+
+        [JsonPropertyName("count")]
+        public int Count { get; set; }
+
+        [JsonPropertyName("summary")]
+        public string Summary { get; set; } = string.Empty;
+    }
+
     public sealed class CanvasExternalWire
     {
         [JsonPropertyName("externalInstanceGuid")]
@@ -84,6 +99,9 @@ namespace GhCopilot.Core.Graph
 
         [JsonPropertyName("lockReason")]
         public string? LockReason { get; set; }
+
+        [JsonPropertyName("outputSamples")]
+        public List<CanvasOutputSample> OutputSamples { get; set; } = new List<CanvasOutputSample>();
     }
 
     public sealed class CanvasZoneBounds
@@ -292,6 +310,17 @@ namespace GhCopilot.Core.Graph
                 }
 
                 sb.AppendLine();
+
+                if (node.OutputSamples != null && node.OutputSamples.Count > 0)
+                {
+                    foreach (CanvasOutputSample sample in node.OutputSamples)
+                    {
+                        if (!string.IsNullOrWhiteSpace(sample.Summary))
+                        {
+                            sb.AppendLine($"  [live] {sample.Param}: {sample.Summary}");
+                        }
+                    }
+                }
 
                 foreach (CanvasRuntimeMessage msg in node.RuntimeMessages)
                 {
