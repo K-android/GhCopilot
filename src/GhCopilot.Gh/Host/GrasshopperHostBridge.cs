@@ -26,7 +26,7 @@ namespace GhCopilot.Gh.Host
     /// Exposes live Grasshopper host state, preview actions, index management, recipes,
     /// multi-provider BYOK generation, and canvas awareness.
     /// </summary>
-    public sealed partial class GrasshopperHostBridge : IGrasshopperHostBridge, IGrasshopperFileBridge, IGrasshopperBakeBridge, IGrasshopperCanvasOrganizerBridge, IGrasshopperNavigatorBridge, IGrasshopperCanvasCaptureBridge, IChatHostBridge, IHeadlessChatBridge
+    public sealed partial class GrasshopperHostBridge : IGrasshopperHostBridge, IGrasshopperFileBridge, IGrasshopperBakeBridge, IGrasshopperCanvasOrganizerBridge, IGrasshopperNavigatorBridge, IGrasshopperCanvasCaptureBridge, IChatHostBridge, IHeadlessChatBridge, IHeadlessProgressSource
     {
         private readonly object _previewLock = new object();
         private readonly object _indexLock = new object();

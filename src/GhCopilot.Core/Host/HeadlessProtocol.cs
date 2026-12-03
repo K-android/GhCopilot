@@ -37,6 +37,12 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("rawPrompt")]
         public string? RawPrompt { get; set; }
+
+        [JsonPropertyName("requestId")]
+        public string? RequestId { get; set; }
+
+        [JsonPropertyName("conversationContext")]
+        public string? ConversationContext { get; set; }
     }
 
     public sealed class HeadlessPromptResponse
@@ -265,6 +271,245 @@ namespace GhCopilot.Core.Host
             {
                 // Ignore cleanup failure.
             }
+        }
+    }
+
+    /// <summary>
+    /// Streams real-time Mantis reasoning thoughts and execution steps to agent_live_progress.json
+    /// using the exact schema polled by DesktopBridge and WebView2.
+    /// </summary>
+    public sealed class MantisLiveProgressWriter
+    {
+        public static string DefaultProgressFilePath => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "BIMCommandCenter",
+            "agent_live_progress.json");
+
+        private sealed class StageItem
+        {
+            [JsonPropertyName("id")]
+            public string Id { get; set; } = string.Empty;
+
+            [JsonPropertyName("phase")]
+            public string Phase { get; set; } = "step";
+
+            [JsonPropertyName("title")]
+            public string Title { get; set; } = string.Empty;
+
+            [JsonPropertyName("detail")]
+            public string Detail { get; set; } = string.Empty;
+
+            [JsonPropertyName("status")]
+            public string Status { get; set; } = "running";
+
+            [JsonPropertyName("elapsedMs")]
+            public long ElapsedMs { get; set; }
+        }
+
+        private sealed class ProgressPayload
+        {
+            [JsonPropertyName("requestId")]
+            public string RequestId { get; set; } = string.Empty;
+
+            [JsonPropertyName("done")]
+            public bool Done { get; set; }
+
+            [JsonPropertyName("activeTitle")]
+            public string ActiveTitle { get; set; } = string.Empty;
+
+            [JsonPropertyName("planSummary")]
+            public string PlanSummary { get; set; } = string.Empty;
+
+            [JsonPropertyName("planExplanation")]
+            public string PlanExplanation { get; set; } = string.Empty;
+
+            [JsonPropertyName("planOps")]
+            public List<string> PlanOps { get; set; } = new List<string>();
+
+            [JsonPropertyName("elapsedMs")]
+            public long ElapsedMs { get; set; }
+
+            [JsonPropertyName("stages")]
+            public List<StageItem> Stages { get; set; } = new List<StageItem>();
+        }
+
+        private readonly object _sync = new object();
+        private readonly string _requestId;
+        private readonly string _outputPath;
+        private readonly Stopwatch _sw = Stopwatch.StartNew();
+        private readonly List<StageItem> _stages = new List<StageItem>();
+        private readonly List<string> _planOps = new List<string>();
+        private string _activeTitle = "Connecting to Mantis...";
+        private string _planSummary = string.Empty;
+        private string _planExplanation = string.Empty;
+        private bool _done;
+        private int _seq;
+
+        public MantisLiveProgressWriter(string? requestId, string? outputPath = null)
+        {
+            _requestId = string.IsNullOrWhiteSpace(requestId) ? Guid.NewGuid().ToString("N") : requestId!.Trim();
+            _outputPath = string.IsNullOrWhiteSpace(outputPath) ? DefaultProgressFilePath : outputPath!.Trim();
+        }
+
+        public string RequestId => _requestId;
+        public string OutputPath => _outputPath;
+
+        public void ReportStage(string? message)
+        {
+            if (string.IsNullOrWhiteSpace(message)) return;
+            string clean = message!.Trim();
+            if (clean.IndexOf("Thought:", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                int idx = clean.IndexOf("Thought:", StringComparison.OrdinalIgnoreCase);
+                string thoughtBody = clean.Substring(idx + "Thought:".Length).Trim();
+                ReportThought(thoughtBody);
+                return;
+            }
+
+            lock (_sync)
+            {
+                for (int i = 0; i < _stages.Count; i++)
+                {
+                    if (string.Equals(_stages[i].Status, "running", StringComparison.OrdinalIgnoreCase))
+                        _stages[i].Status = "done";
+                }
+
+                string truncatedTitle = Truncate(clean, 140);
+                _stages.Add(new StageItem
+                {
+                    Id = "mantis_" + (++_seq),
+                    Phase = clean.IndexOf("retry", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            clean.IndexOf("repair", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            clean.IndexOf("correcting", StringComparison.OrdinalIgnoreCase) >= 0
+                        ? "retry"
+                        : "step",
+                    Title = truncatedTitle,
+                    Detail = string.Empty,
+                    Status = "running",
+                    ElapsedMs = _sw.ElapsedMilliseconds
+                });
+                _activeTitle = truncatedTitle;
+            }
+            Emit();
+        }
+
+        public void ReportThought(string? thoughtText, IEnumerable<string>? plannedOps = null)
+        {
+            if (string.IsNullOrWhiteSpace(thoughtText)) return;
+            string cleanThought = thoughtText!.Replace("\r\n", "\n").Trim();
+            lock (_sync)
+            {
+                _planSummary = "Mantis Reasoning";
+                _planExplanation = cleanThought.Length <= 500 ? cleanThought : cleanThought.Substring(0, 499) + "…";
+                if (plannedOps != null)
+                {
+                    _planOps.Clear();
+                    foreach (string op in plannedOps)
+                    {
+                        if (!string.IsNullOrWhiteSpace(op) && _planOps.Count < 10)
+                            _planOps.Add(op.Trim());
+                    }
+                }
+
+                for (int i = 0; i < _stages.Count; i++)
+                {
+                    if (string.Equals(_stages[i].Status, "running", StringComparison.OrdinalIgnoreCase))
+                        _stages[i].Status = "done";
+                }
+
+                _stages.Add(new StageItem
+                {
+                    Id = "mantis_thought_" + (++_seq),
+                    Phase = "thought",
+                    Title = "💭 AI Reasoning",
+                    Detail = cleanThought.Length <= 380 ? cleanThought : cleanThought.Substring(0, 379) + "…",
+                    Status = "done",
+                    ElapsedMs = _sw.ElapsedMilliseconds
+                });
+                _activeTitle = "💭 Mantis thinking...";
+            }
+            Emit();
+        }
+
+        public void Finish(bool ok, string? finalNote = null)
+        {
+            lock (_sync)
+            {
+                for (int i = 0; i < _stages.Count; i++)
+                {
+                    if (string.Equals(_stages[i].Status, "running", StringComparison.OrdinalIgnoreCase))
+                        _stages[i].Status = ok ? "done" : "error";
+                }
+                if (!string.IsNullOrWhiteSpace(finalNote))
+                    _activeTitle = Truncate(finalNote!, 140);
+                _done = true;
+            }
+            Emit();
+        }
+
+        private void Emit()
+        {
+            string json;
+            lock (_sync)
+            {
+                var snap = new ProgressPayload
+                {
+                    RequestId = _requestId,
+                    Done = _done,
+                    ActiveTitle = _activeTitle,
+                    PlanSummary = _planSummary,
+                    PlanExplanation = _planExplanation,
+                    PlanOps = new List<string>(_planOps),
+                    ElapsedMs = _sw.ElapsedMilliseconds,
+                    Stages = new List<StageItem>(_stages.Count)
+                };
+                for (int i = 0; i < _stages.Count; i++)
+                {
+                    StageItem st = _stages[i];
+                    snap.Stages.Add(new StageItem
+                    {
+                        Id = st.Id,
+                        Phase = st.Phase,
+                        Title = st.Title,
+                        Detail = st.Detail,
+                        Status = st.Status,
+                        ElapsedMs = st.ElapsedMs
+                    });
+                }
+                json = JsonSerializer.Serialize(snap);
+            }
+
+            try
+            {
+                string? dir = Path.GetDirectoryName(_outputPath);
+                if (!string.IsNullOrWhiteSpace(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir!);
+
+                string tmp = Path.Combine(dir ?? ".", ".mantis_prog_" + Guid.NewGuid().ToString("N") + ".tmp");
+                File.WriteAllText(tmp, json, new UTF8Encoding(false));
+                try
+                {
+                    if (File.Exists(_outputPath))
+                        File.Replace(tmp, _outputPath, null);
+                    else
+                        File.Move(tmp, _outputPath);
+                }
+                catch
+                {
+                    File.Copy(tmp, _outputPath, true);
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                }
+            }
+            catch
+            {
+                // Best-effort telemetry write.
+            }
+        }
+
+        private static string Truncate(string raw, int maxLen)
+        {
+            string clean = raw.Replace("\r", " ").Replace("\n", " ").Trim();
+            return clean.Length <= maxLen ? clean : clean.Substring(0, Math.Max(0, maxLen - 1)) + "…";
         }
     }
 }

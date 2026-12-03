@@ -132,6 +132,11 @@ namespace GhCopilot.Core.Host
         public string Error { get; set; } = string.Empty;
     }
 
+    public interface IHeadlessProgressSource
+    {
+        event System.Action<string>? ProgressStageChanged;
+    }
+
     public interface IGrasshopperNavigatorBridge
     {
         GhSolveDiagnosticsReport DiagnoseCanvasSolve();

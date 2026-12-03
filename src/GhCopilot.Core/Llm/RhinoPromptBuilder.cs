@@ -38,6 +38,10 @@ namespace GhCopilot.Core.Llm
             @"^(?:selected\s+option\b|ok\b|okay\b|yes\b|yeah\b|yep\b|no\b|nope\b|sure\b|thanks\b|thank\s+you\b|hi\b|hello\b|hey\b)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        private static readonly Regex FollowUpOrRetryRegex = new Regex(
+            @"\b(?:didn'?t|did\s*not|didnot|not\s+yet|haven'?t|still\s+haven'?t|try\s+again|retry|continue|resume|same\s+one|as\s+above|above|earlier|previous|before|instead|actually)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         private static readonly string[] MetadataBlockMarkers =
         {
             "[PROVEN RHINO/GH KNOWLEDGE SKILLS",
@@ -131,10 +135,20 @@ namespace GhCopilot.Core.Llm
             return isGrasshopperOpen ? CopilotWorkMode.Grasshopper : CopilotWorkMode.RhinoDirect;
         }
 
-        public static bool ShouldAskExecutionTarget(string? rawPrompt, bool isGrasshopperOpen)
+        public static bool ShouldAskExecutionTarget(string? rawPrompt, bool isGrasshopperOpen, bool hasActiveSessionTarget = false)
         {
+            if (hasActiveSessionTarget)
+            {
+                return false;
+            }
+
             string text = ExtractUserIntentText(rawPrompt);
             if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            if (FollowUpOrRetryRegex.IsMatch(text))
             {
                 return false;
             }

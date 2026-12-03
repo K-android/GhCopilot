@@ -20,7 +20,7 @@ namespace GhCopilot.Rhino.Host
     /// Executes natural-language commands, conversational queries, and demo geometry directly against
     /// <see cref="RhinoDoc.ActiveDoc"/> without requiring Grasshopper to be opened.
     /// </summary>
-    internal sealed class RhinoHostBridge : IRhinoHostBridge, IHeadlessChatBridge, IActionPlanHost<RhinoActionPlan>
+    internal sealed class RhinoHostBridge : IRhinoHostBridge, IHeadlessChatBridge, IHeadlessProgressSource, IActionPlanHost<RhinoActionPlan>
     {
         private static readonly JsonSerializerOptions PlanJsonOptions = new JsonSerializerOptions
         {
@@ -332,7 +332,7 @@ namespace GhCopilot.Rhino.Host
             CancellationToken cancellationToken)
         {
             string trimmed = (prompt ?? string.Empty).Trim();
-            if (!await _gate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+            if (!await _gate.WaitAsync(3000, cancellationToken).ConfigureAwait(false))
             {
                 return FailureResponse("A Rhino Copilot request is already running.");
             }
@@ -908,6 +908,11 @@ namespace GhCopilot.Rhino.Host
                 promptTokens += turnResult.Usage.PromptTokens;
                 responseTokens += turnResult.Usage.ResponseTokens;
                 durationMs += turnResult.Usage.DurationMs;
+
+                if (turnResult.HasToolCalls && !string.IsNullOrWhiteSpace(turnResult.Text))
+                {
+                    ReportStage("🧠 Thought: " + turnResult.Text.Trim());
+                }
 
                 messages.Add(new LlmToolTurnMessage
                 {
@@ -2033,6 +2038,27 @@ namespace GhCopilot.Rhino.Host
                     break;
                 }
             }
+            }
+            catch (OperationCanceledException)
+            {
+                if (!string.IsNullOrWhiteSpace(userText))
+                {
+                    try
+                    {
+                        Session.CompleteTurn(
+                            userText,
+                            "[Stopped by user before completion — prior requirements and selected options still apply unless the user changes them.]",
+                            AppSettings.DefaultMaxContextTokens);
+                    }
+                    catch { }
+                }
+                try
+                {
+                    global::Rhino.RhinoApp.InvokeOnUiThread((Action)(() =>
+                        _diffPreview.SetStatusAura(RhinoDoc.ActiveDoc, "idle")));
+                }
+                catch { }
+                throw;
             }
             catch
             {

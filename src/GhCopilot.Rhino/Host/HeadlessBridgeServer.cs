@@ -25,6 +25,10 @@ namespace GhCopilot.Rhino.Host
         };
 
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        private static readonly object _activeRunLock = new object();
+        private static CancellationTokenSource? _activePromptCts;
+        private static string _activeRequestId = string.Empty;
+        private static CopilotWorkMode? _lastResolvedWorkMode;
 
         private readonly int _pid;
         private readonly string _pipeName;
@@ -109,6 +113,7 @@ namespace GhCopilot.Rhino.Host
             string host = DetectHostType();
             string requestedModeNorm = (request?.Mode ?? string.Empty).Trim().ToLowerInvariant();
             bool allowEmptyPrompt = requestedModeNorm == "ping"
+                || requestedModeNorm == "cancel"
                 || requestedModeNorm == "rhino_context"
                 || requestedModeNorm == "preview_accept"
                 || requestedModeNorm == "preview_reject"
@@ -129,26 +134,52 @@ namespace GhCopilot.Rhino.Host
                 return emptyErr;
             }
 
+            if (requestedModeNorm == "cancel")
+            {
+                bool cancelledAny = false;
+                string activeReqId;
+                lock (_activeRunLock)
+                {
+                    activeReqId = _activeRequestId;
+                    if (_activePromptCts != null)
+                    {
+                        try { _activePromptCts.Cancel(); cancelledAny = true; } catch { }
+                    }
+                }
+                if (!string.IsNullOrWhiteSpace(activeReqId))
+                {
+                    try
+                    {
+                        new MantisLiveProgressWriter(activeReqId).Finish(false, "Stopped by user.");
+                    }
+                    catch { }
+                }
+                return new HeadlessPromptResponse
+                {
+                    Status = "ok",
+                    Summary = cancelledAny ? "Cancelled active Mantis run." : "No active Mantis run to cancel.",
+                    Explanation = cancelledAny ? "Cancellation signal sent to Mantis." : "Mantis is idle.",
+                    Host = host
+                };
+            }
+
             if (requestedModeNorm == "ping")
             {
-                bool hasDoc = false;
-                bool gh1Open = false;
-                bool gh2Open = false;
-                try
+                bool isBusy;
+                lock (_activeRunLock)
                 {
-                    RhinoApp.InvokeOnUiThread((Action)(() =>
-                    {
-                        hasDoc = RhinoDoc.ActiveDoc != null;
-                        gh1Open = CopilotHostRegistry.GrasshopperBridge?.IsCanvasCreated == true;
-                        gh2Open = CopilotHostRegistry.Grasshopper2Bridge?.IsCanvasCreated == true;
-                    }));
+                    isBusy = _activePromptCts != null;
                 }
-                catch { }
+                bool hasRhino = CopilotHostRegistry.RhinoBridge != null;
+                bool hasDoc = false;
+                try { hasDoc = RhinoDoc.ActiveDoc != null; } catch { }
+                bool gh1Open = CopilotHostRegistry.GrasshopperBridge?.IsCanvasCreated == true;
+                bool gh2Open = CopilotHostRegistry.Grasshopper2Bridge?.IsCanvasCreated == true;
                 return new HeadlessPromptResponse
                 {
                     Status = "ok",
                     Summary = "pong",
-                    Explanation = $"doc={hasDoc};gh1={gh1Open};gh2={gh2Open}",
+                    Explanation = $"rhino={hasRhino};doc={hasDoc};gh1={gh1Open};gh2={gh2Open};busy={isBusy}",
                     Host = host
                 };
             }
@@ -690,6 +721,10 @@ namespace GhCopilot.Rhino.Host
                     foldedTurns = folded,
                     summaryLength = CopilotHostRegistry.SharedSession.Summary.Length
                 });
+                lock (_activeRunLock)
+                {
+                    _lastResolvedWorkMode = null;
+                }
                 return new HeadlessPromptResponse
                 {
                     Status = "ok",
@@ -771,18 +806,48 @@ namespace GhCopilot.Rhino.Host
             }
 
             int timeoutSec = request.TimeoutSeconds > 0 ? Math.Max(15, Math.Min(600, request.TimeoutSeconds)) : 180;
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+            CancellationTokenSource? prevCts = null;
+            using var runCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            runCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+            string reqId = string.IsNullOrWhiteSpace(request.RequestId) ? Guid.NewGuid().ToString("N") : request.RequestId!.Trim();
+            lock (_activeRunLock)
+            {
+                prevCts = _activePromptCts;
+                _activePromptCts = runCts;
+                _activeRequestId = reqId;
+            }
+            if (prevCts != null)
+            {
+                try { prevCts.Cancel(); } catch { }
+            }
+
+            var progressWriter = new MantisLiveProgressWriter(reqId);
+            Action<string> progressHandler = msg => progressWriter.ReportStage(msg);
+            IHeadlessProgressSource? hookedRhino = CopilotHostRegistry.RhinoBridge as IHeadlessProgressSource;
+            IHeadlessProgressSource? hookedGh = CopilotHostRegistry.GrasshopperBridge as IHeadlessProgressSource;
+            if (hookedRhino != null) hookedRhino.ProgressStageChanged += progressHandler;
+            if (hookedGh != null) hookedGh.ProgressStageChanged += progressHandler;
+            bool finishedCleanly = false;
+            string finishNote = string.Empty;
 
             try
             {
+                progressWriter.ReportStage("🔗 Connected to Rhino engine; analyzing request...");
                 string userIntentText = RhinoPromptBuilder.ExtractUserIntentText(
                     !string.IsNullOrWhiteSpace(request.RawPrompt) ? request.RawPrompt : request.Prompt);
                 bool isAutoMode = string.IsNullOrWhiteSpace(requestedModeNorm) || requestedModeNorm == "auto";
                 bool isGhOpenNow = CopilotHostRegistry.GrasshopperBridge?.IsCanvasCreated == true
                     || CopilotHostRegistry.Grasshopper2Bridge?.IsCanvasCreated == true;
+                bool hasActiveSessionTarget;
+                CopilotWorkMode? stickyMode;
+                lock (_activeRunLock)
+                {
+                    stickyMode = _lastResolvedWorkMode;
+                }
+                hasActiveSessionTarget = stickyMode.HasValue ||
+                    (CopilotHostRegistry.RhinoBridge is RhinoHostBridge rbSession && rbSession.Session.Messages.Count > 0);
 
-                if (isAutoMode && !request.LearnMode && RhinoPromptBuilder.ShouldAskExecutionTarget(userIntentText, isGhOpenNow))
+                if (isAutoMode && !request.LearnMode && RhinoPromptBuilder.ShouldAskExecutionTarget(userIntentText, isGhOpenNow, hasActiveSessionTarget))
                 {
                     string diagMsg = isGhOpenNow
                         ? "Grasshopper canvas is currently open, and your request can be built either directly in Rhino 3D or as a parametric Grasshopper script."
@@ -814,6 +879,8 @@ namespace GhCopilot.Rhino.Host
                             }
                         }
                     });
+                    finishedCleanly = true;
+                    finishNote = "Waiting for user choice (Rhino vs Grasshopper)...";
                     return new HeadlessPromptResponse
                     {
                         Status = "user_choices",
@@ -826,17 +893,29 @@ namespace GhCopilot.Rhino.Host
 
                 CopilotWorkMode mode = request.LearnMode
                     ? CopilotWorkMode.RhinoDirect
-                    : ResolveRequestedMode(request.Mode, userIntentText);
+                    : ResolveRequestedMode(request.Mode, userIntentText, stickyMode);
+                if (!request.LearnMode)
+                {
+                    lock (_activeRunLock)
+                    {
+                        _lastResolvedWorkMode = mode;
+                    }
+                }
+
+                string effectiveExecutionPrompt = string.IsNullOrWhiteSpace(request.ConversationContext)
+                    ? request.Prompt
+                    : $"{request.Prompt}\n\n[RECENT CONVERSATION HISTORY — HONOR USER'S PRIOR CHOICES]:\n{request.ConversationContext!.Trim()}";
 
                 if (mode == CopilotWorkMode.RhinoDirect)
                 {
                     IRhinoHostBridge? rhinoBridge = CopilotHostRegistry.RhinoBridge;
                     if (rhinoBridge is null)
                     {
+                        finishNote = "Rhino Direct host bridge is not initialized.";
                         var missing = new HeadlessPromptResponse
                         {
                             Status = "error",
-                            Summary = "Rhino Direct host bridge is not initialized.",
+                            Summary = finishNote,
                             Host = host
                         };
                         missing.Errors.Add(missing.Summary);
@@ -852,39 +931,39 @@ namespace GhCopilot.Rhino.Host
 
                     CopilotGenerationResponse resp = rhinoBridge is RhinoHostBridge directRhinoBridge
                         ? await directRhinoBridge.SendHeadlessChatWithOptionsAsync(
-                            request.Prompt,
+                            effectiveExecutionPrompt,
                             request.SkipPlanFirst,
                             request.CaptureViewport,
                             request.ImageBase64,
                             request.ImageMimeType,
                             request.LearnMode,
-                            timeoutCts.Token).ConfigureAwait(false)
+                            runCts.Token).ConfigureAwait(false)
                         : rhinoBridge is IHeadlessChatBridge headlessRhino
                             ? await headlessRhino.SendHeadlessChatAsync(
-                                request.Prompt,
+                                effectiveExecutionPrompt,
                                 request.SkipPlanFirst,
                                 request.CaptureViewport,
-                                timeoutCts.Token).ConfigureAwait(false)
+                                runCts.Token).ConfigureAwait(false)
                             : await rhinoBridge.SendRhinoChatAsync(
-                                request.Prompt,
+                                effectiveExecutionPrompt,
                                 explainOnly: false,
-                                timeoutCts.Token).ConfigureAwait(false);
+                                runCts.Token).ConfigureAwait(false);
 
                     steps.Add(resp.IsSuccess
                         ? $"2. Executed Rhino actions ({resp.NodeCount} object(s))"
                         : $"2. Initial pass reported issues: {resp.StatusLine}");
 
                     // Phase 1 Verify & Self-Repair Loop: if execution failed or returned validator errors in auto mode, attempt 1 targeted repair
-                    if (!request.LearnMode && !resp.IsSuccess && request.SkipPlanFirst && rhinoBridge is IHeadlessChatBridge repairRhino && !timeoutCts.IsCancellationRequested)
+                    if (!request.LearnMode && !resp.IsSuccess && request.SkipPlanFirst && rhinoBridge is IHeadlessChatBridge repairRhino && !runCts.IsCancellationRequested)
                     {
                         string diag = string.Join("; ", resp.ValidatorWarnings.Count > 0 ? resp.ValidatorWarnings : new[] { resp.StatusLine ?? "Execution error" });
-                        string repairPrompt = $"{request.Prompt}\n\n[AUTO-REPAIR DIAGNOSTIC FROM PREVIOUS ATTEMPT]: {diag}. Please correct the RhinoActionPlan using valid geometry/selectors and retry.";
+                        string repairPrompt = $"{effectiveExecutionPrompt}\n\n[AUTO-REPAIR DIAGNOSTIC FROM PREVIOUS ATTEMPT]: {diag}. Please correct the RhinoActionPlan using valid geometry/selectors and retry.";
                         steps.Add("3. Auto-repair loop retrying with Rhino diagnostic feedback");
                         CopilotGenerationResponse retryResp = await repairRhino.SendHeadlessChatAsync(
                             repairPrompt,
                             skipPlanFirst: true,
                             captureViewport: false,
-                            timeoutCts.Token).ConfigureAwait(false);
+                            runCts.Token).ConfigureAwait(false);
                         if (retryResp.IsSuccess)
                         {
                             retryResp.PromptTokens += resp.PromptTokens;
@@ -910,16 +989,22 @@ namespace GhCopilot.Rhino.Host
                     HeadlessPromptResponse mapped = MapResponse(resp, host);
                     mapped.OriginalPrompt = userIntentText;
                     mapped.Steps.AddRange(steps);
+                    finishedCleanly = resp.IsSuccess || !string.IsNullOrWhiteSpace(resp.UserChoiceJson);
+                    finishNote = !string.IsNullOrWhiteSpace(resp.UserChoiceJson)
+                        ? "Waiting for user input..."
+                        : (resp.StatusLine ?? "Mantis finished.");
                     return mapped;
                 }
 
                 if (mode == CopilotWorkMode.Grasshopper2)
                 {
+                    progressWriter.ReportStage("⏳ Ensuring Grasshopper 2 canvas is open...");
                     IGrasshopperHostBridge? gh2Bridge = CopilotHostRegistry.Grasshopper2Bridge
-                        ?? await EnsureGrasshopper2LoadedAsync(timeoutCts.Token).ConfigureAwait(false);
+                        ?? await EnsureGrasshopper2LoadedAsync(runCts.Token).ConfigureAwait(false);
 
                     if (gh2Bridge is null)
                     {
+                        finishNote = "Grasshopper 2 host bridge is unavailable.";
                         var missingGh2 = new HeadlessPromptResponse
                         {
                             Status = "error",
@@ -930,19 +1015,41 @@ namespace GhCopilot.Rhino.Host
                         return missingGh2;
                     }
 
-                    CopilotGenerationResponse gh2Resp = await InvokeGhBridgeAsync(gh2Bridge, request, timeoutCts.Token).ConfigureAwait(false);
+                    var ghReq = new HeadlessPromptRequest
+                    {
+                        Prompt = effectiveExecutionPrompt,
+                        Mode = request.Mode,
+                        SkipPlanFirst = request.SkipPlanFirst,
+                        CaptureViewport = request.CaptureViewport,
+                        TimeoutSeconds = request.TimeoutSeconds,
+                        ImageBase64 = request.ImageBase64,
+                        ImageMimeType = request.ImageMimeType,
+                        LearnMode = request.LearnMode,
+                        RawPrompt = request.RawPrompt,
+                        RequestId = reqId
+                    };
+                    CopilotGenerationResponse gh2Resp = await InvokeGhBridgeAsync(gh2Bridge, ghReq, runCts.Token).ConfigureAwait(false);
                     HeadlessPromptResponse gh2Mapped = MapResponse(gh2Resp, host);
+                    gh2Mapped.OriginalPrompt = userIntentText;
                     gh2Mapped.Steps.Add("1. Resolved Grasshopper 2 execution mode");
                     gh2Mapped.Steps.Add(gh2Resp.IsSuccess
                         ? $"2. Built/updated Grasshopper 2 definition ({gh2Resp.NodeCount} node(s))"
                         : $"2. Grasshopper 2 execution returned errors: {gh2Resp.StatusLine}");
+                    finishedCleanly = gh2Resp.IsSuccess;
+                    finishNote = gh2Resp.StatusLine ?? "Grasshopper 2 finished.";
                     return gh2Mapped;
                 }
 
+                progressWriter.ReportStage("⏳ Waiting for Grasshopper canvas to be ready...");
                 IGrasshopperHostBridge? ghBridge = CopilotHostRegistry.GrasshopperBridge;
                 if (ghBridge is null || !ghBridge.IsCanvasCreated)
                 {
-                    ghBridge = await EnsureGrasshopperLoadedAsync(timeoutCts.Token).ConfigureAwait(false);
+                    ghBridge = await EnsureGrasshopperLoadedAsync(runCts.Token).ConfigureAwait(false);
+                    if (ghBridge is IHeadlessProgressSource newGh && hookedGh == null)
+                    {
+                        hookedGh = newGh;
+                        hookedGh.ProgressStageChanged += progressHandler;
+                    }
                 }
 
                 bool fellBackToGh2 = false;
@@ -954,6 +1061,7 @@ namespace GhCopilot.Rhino.Host
 
                 if (ghBridge is null || !ghBridge.IsCanvasCreated)
                 {
+                    finishNote = "Grasshopper canvas did not open within 25 seconds.";
                     var missingGh = new HeadlessPromptResponse
                     {
                         Status = "error",
@@ -964,7 +1072,21 @@ namespace GhCopilot.Rhino.Host
                     return missingGh;
                 }
 
-                CopilotGenerationResponse ghResp = await InvokeGhBridgeAsync(ghBridge, request, timeoutCts.Token).ConfigureAwait(false);
+                progressWriter.ReportStage("⚙️ Generating Grasshopper definition...");
+                var gh1Req = new HeadlessPromptRequest
+                {
+                    Prompt = effectiveExecutionPrompt,
+                    Mode = request.Mode,
+                    SkipPlanFirst = request.SkipPlanFirst,
+                    CaptureViewport = request.CaptureViewport,
+                    TimeoutSeconds = request.TimeoutSeconds,
+                    ImageBase64 = request.ImageBase64,
+                    ImageMimeType = request.ImageMimeType,
+                    LearnMode = request.LearnMode,
+                    RawPrompt = request.RawPrompt,
+                    RequestId = reqId
+                };
+                CopilotGenerationResponse ghResp = await InvokeGhBridgeAsync(ghBridge, gh1Req, runCts.Token).ConfigureAwait(false);
                 HeadlessPromptResponse ghMapped = MapResponse(ghResp, host);
                 ghMapped.OriginalPrompt = userIntentText;
                 ghMapped.Steps.Add(fellBackToGh2
@@ -973,10 +1095,13 @@ namespace GhCopilot.Rhino.Host
                 ghMapped.Steps.Add(ghResp.IsSuccess
                     ? $"2. Built/updated {(fellBackToGh2 ? "Grasshopper 2" : "Grasshopper")} definition ({ghResp.NodeCount} node(s))"
                     : $"2. {(fellBackToGh2 ? "Grasshopper 2" : "Grasshopper")} execution returned errors: {ghResp.StatusLine}");
+                finishedCleanly = ghResp.IsSuccess;
+                finishNote = ghResp.StatusLine ?? "Grasshopper finished.";
                 return ghMapped;
             }
             catch (OperationCanceledException)
             {
+                finishNote = "Stopped / cancelled.";
                 var cancelled = new HeadlessPromptResponse
                 {
                     Status = "error",
@@ -988,6 +1113,7 @@ namespace GhCopilot.Rhino.Host
             }
             catch (Exception ex)
             {
+                finishNote = ex.Message;
                 var failed = new HeadlessPromptResponse
                 {
                     Status = "error",
@@ -996,6 +1122,20 @@ namespace GhCopilot.Rhino.Host
                 };
                 failed.Errors.Add(ex.Message);
                 return failed;
+            }
+            finally
+            {
+                if (hookedRhino != null) hookedRhino.ProgressStageChanged -= progressHandler;
+                if (hookedGh != null) hookedGh.ProgressStageChanged -= progressHandler;
+                try { progressWriter.Finish(finishedCleanly, finishNote); } catch { }
+                lock (_activeRunLock)
+                {
+                    if (ReferenceEquals(_activePromptCts, runCts))
+                    {
+                        _activePromptCts = null;
+                        _activeRequestId = string.Empty;
+                    }
+                }
             }
         }
 
@@ -1025,7 +1165,7 @@ namespace GhCopilot.Rhino.Host
             return bridge.RunPromptAsync(request.Prompt, cancellationToken);
         }
 
-        private static CopilotWorkMode ResolveRequestedMode(string? requestedMode, string prompt)
+        private static CopilotWorkMode ResolveRequestedMode(string? requestedMode, string prompt, CopilotWorkMode? stickyMode = null)
         {
             string normalized = (requestedMode ?? string.Empty).Trim().ToLowerInvariant();
             if (normalized == "rhino" || normalized == "rhinodirect")
@@ -1056,8 +1196,13 @@ namespace GhCopilot.Rhino.Host
             CopilotWorkMode autoMode = RhinoPromptBuilder.ResolveEffectiveMode(
                 CopilotWorkMode.Auto,
                 prompt,
-                isGh1Open || isGh2Open,
+                isGh1Open || isGh2Open || stickyMode == CopilotWorkMode.Grasshopper || stickyMode == CopilotWorkMode.Grasshopper2,
                 useRhinoSelection: false);
+
+            if (stickyMode == CopilotWorkMode.RhinoDirect && !RhinoPromptBuilder.HasExplicitGrasshopperIntent(prompt))
+            {
+                return CopilotWorkMode.RhinoDirect;
+            }
 
             if (autoMode == CopilotWorkMode.Grasshopper && isGh2Open && !isGh1Open)
             {
@@ -1284,7 +1429,22 @@ namespace GhCopilot.Rhino.Host
                         PipeOptions.Asynchronous);
 
                     await WaitForConnectionAsync(server, cancellationToken).ConfigureAwait(false);
-                    await HandleClientAsync(server, cancellationToken).ConfigureAwait(false);
+                    NamedPipeServerStream connectedClient = server;
+                    server = null;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using (connectedClient)
+                            {
+                                await HandleClientAsync(connectedClient, cancellationToken).ConfigureAwait(false);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            StartupDiagnostics.Write("Headless client handler error.", ex);
+                        }
+                    });
                 }
                 catch (OperationCanceledException)
                 {

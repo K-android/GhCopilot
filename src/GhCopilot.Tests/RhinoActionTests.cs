@@ -913,6 +913,40 @@ namespace GhCopilot.Tests
             Assert.False(RhinoPromptBuilder.ShouldAskExecutionTarget("create a parametric spiral staircase in grasshopper", isGrasshopperOpen: false));
             Assert.False(RhinoPromptBuilder.ShouldAskExecutionTarget("what objects are currently selected?", isGrasshopperOpen: false));
             Assert.False(RhinoPromptBuilder.ShouldAskExecutionTarget("Selected option 1: 3D Studio Preset", isGrasshopperOpen: false));
+            Assert.False(RhinoPromptBuilder.ShouldAskExecutionTarget("create a spiral staircase", isGrasshopperOpen: false, hasActiveSessionTarget: true));
+            Assert.False(RhinoPromptBuilder.ShouldAskExecutionTarget("you didnot make the staircase yet", isGrasshopperOpen: false));
+            Assert.False(RhinoPromptBuilder.ShouldAskExecutionTarget("try again and build the staircase", isGrasshopperOpen: false));
+        }
+
+        [Fact]
+        public void MantisLiveProgressWriter_WritesThoughtPlanAndStageJsonAtomically()
+        {
+            string tempFile = Path.Combine(Path.GetTempPath(), "mantis_prog_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                var writer = new MantisLiveProgressWriter("req_test_123", tempFile);
+                writer.ReportStage("🔗 Connected to Rhino engine...");
+                writer.ReportStage("🧠 Thought: Building a 3200mm U-shaped staircase with mid-landing and tubular handrails.");
+                writer.ReportStage("🐍 Running RhinoCommon script: U-Shaped Staircase...");
+                writer.Finish(true, "Applied directly to Rhino: 46 created.");
+
+                Assert.True(File.Exists(tempFile));
+                using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(tempFile));
+                JsonElement root = doc.RootElement;
+                Assert.Equal("req_test_123", root.GetProperty("requestId").GetString());
+                Assert.True(root.GetProperty("done").GetBoolean());
+                Assert.Equal("Mantis Reasoning", root.GetProperty("planSummary").GetString());
+                Assert.Contains("3200mm U-shaped staircase", root.GetProperty("planExplanation").GetString());
+
+                JsonElement stages = root.GetProperty("stages");
+                Assert.True(stages.GetArrayLength() >= 3);
+                Assert.Equal("thought", stages[1].GetProperty("phase").GetString());
+                Assert.Equal("done", stages[2].GetProperty("status").GetString());
+            }
+            finally
+            {
+                try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+            }
         }
 
         private sealed class StubHttpHandler : HttpMessageHandler
