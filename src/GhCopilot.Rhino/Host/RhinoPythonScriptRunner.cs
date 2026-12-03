@@ -79,19 +79,30 @@ namespace GhCopilot.Rhino.Host
                 return result;
             }
 
-            // Snapshot existing object IDs, runtime serial numbers, and lightweight geometry clones (capped at 40) for diff preview.
+            if (!doc.UndoRecordingEnabled)
+            {
+                doc.UndoRecordingEnabled = true;
+            }
+
+            // Snapshot existing object IDs, runtime serial numbers, attributes, and geometry clones
+            // for deterministic in-place rollback (capped at 500 objects to bound memory).
             var beforeObjects = new Dictionary<Guid, uint>();
             var beforeGeomSnapshots = new Dictionary<Guid, GeometryBase>();
+            var beforeAttrSnapshots = new Dictionary<Guid, ObjectAttributes>();
             int beforeInvalidCount = 0;
             foreach (RhinoObject obj in doc.Objects)
             {
                 if (obj == null || obj.IsDeleted) continue;
                 beforeObjects[obj.Id] = obj.RuntimeSerialNumber;
                 if (obj.Geometry != null && !obj.Geometry.IsValid) beforeInvalidCount++;
-                if (beforeGeomSnapshots.Count < 40 && obj.Geometry != null && obj.Geometry.IsValid && !obj.IsHidden)
+                if (beforeGeomSnapshots.Count < 500 && obj.Geometry != null)
                 {
                     GeometryBase? dup = obj.Geometry.Duplicate();
                     if (dup != null) beforeGeomSnapshots[obj.Id] = dup;
+                }
+                if (beforeAttrSnapshots.Count < 500 && obj.Attributes != null)
+                {
+                    beforeAttrSnapshots[obj.Id] = obj.Attributes.Duplicate();
                 }
             }
 
@@ -111,7 +122,8 @@ namespace GhCopilot.Rhino.Host
                 : "Mantis: " + description!.Trim();
             if (undoLabel.Length > 80) undoLabel = undoLabel.Substring(0, 80);
 
-            uint undoSerial = doc.BeginUndoRecord(undoLabel);
+            bool manageManualUndo = !global::Rhino.Commands.Command.InCommand();
+            uint undoSerial = manageManualUndo ? doc.BeginUndoRecord(undoLabel) : 0;
             bool undoEnded = false;
 
             try
@@ -127,14 +139,16 @@ namespace GhCopilot.Rhino.Host
                     "sc.doc = doc\n";
 
                 bool executed = py.ExecuteScript(preamble + "\n" + code);
-                doc.EndUndoRecord(undoSerial);
-                undoEnded = true;
+                if (undoSerial > 0)
+                {
+                    doc.EndUndoRecord(undoSerial);
+                    undoEnded = true;
+                }
 
                 if (!executed)
                 {
-                    if (undoSerial > 0) doc.Undo();
                     result.Ok = false;
-                    result.RolledBack = undoSerial > 0;
+                    result.RolledBack = RollbackDocumentMutations(doc, beforeObjects, beforeGeomSnapshots, beforeAttrSnapshots);
                     result.Stdout = stdout.ToString().Trim();
                     result.Error = "Python script returned false (execution did not complete).";
                     return result;
@@ -170,10 +184,10 @@ namespace GhCopilot.Rhino.Host
                             GeometryBase? dup = obj.Geometry.Duplicate();
                             if (dup != null) result.AddedPreviewGeometry.Add(dup);
                         }
-                        if (result.RemovedPreviewGeometry.Count < 40 && beforeGeomSnapshots.TryGetValue(obj.Id, out GeometryBase? oldGeom))
+                        if (result.RemovedPreviewGeometry.Count < 40 && beforeGeomSnapshots.TryGetValue(obj.Id, out GeometryBase? oldGeom) && oldGeom != null)
                         {
-                            result.RemovedPreviewGeometry.Add(oldGeom);
-                            beforeGeomSnapshots.Remove(obj.Id);
+                            GeometryBase? oldCopy = oldGeom.Duplicate();
+                            if (oldCopy != null) result.RemovedPreviewGeometry.Add(oldCopy);
                         }
                     }
                 }
@@ -183,19 +197,13 @@ namespace GhCopilot.Rhino.Host
                     if (!afterObjects.ContainsKey(prevId))
                     {
                         result.DeletedCount++;
-                        if (result.RemovedPreviewGeometry.Count < 40 && beforeGeomSnapshots.TryGetValue(prevId, out GeometryBase? deletedGeom))
+                        if (result.RemovedPreviewGeometry.Count < 40 && beforeGeomSnapshots.TryGetValue(prevId, out GeometryBase? deletedGeom) && deletedGeom != null)
                         {
-                            result.RemovedPreviewGeometry.Add(deletedGeom);
-                            beforeGeomSnapshots.Remove(prevId);
+                            GeometryBase? delCopy = deletedGeom.Duplicate();
+                            if (delCopy != null) result.RemovedPreviewGeometry.Add(delCopy);
                         }
                     }
                 }
-
-                foreach (GeometryBase unused in beforeGeomSnapshots.Values)
-                {
-                    try { unused.Dispose(); } catch { }
-                }
-                beforeGeomSnapshots.Clear();
 
                 result.InvalidGeometryCount = afterInvalidCount;
                 result.OpenBrepCount = afterOpenBreps;
@@ -205,9 +213,8 @@ namespace GhCopilot.Rhino.Host
                 int newlyInvalid = Math.Max(0, afterInvalidCount - beforeInvalidCount);
                 if (rollbackOnInvalidGeometry && newlyInvalid > 0 && (result.CreatedCount + result.ModifiedCount + result.DeletedCount) > 0)
                 {
-                    if (undoSerial > 0) doc.Undo();
                     result.Ok = false;
-                    result.RolledBack = true;
+                    result.RolledBack = RollbackDocumentMutations(doc, beforeObjects, beforeGeomSnapshots, beforeAttrSnapshots);
                     result.Error = $"Script introduced {newlyInvalid} invalid Rhino geometry object(s) and was automatically rolled back.";
                     return result;
                 }
@@ -218,21 +225,17 @@ namespace GhCopilot.Rhino.Host
             }
             catch (Exception ex)
             {
-                if (!undoEnded)
+                if (undoSerial > 0 && !undoEnded)
                 {
-                    try { doc.EndUndoRecord(undoSerial); } catch { }
+                    try { doc.EndUndoRecord(undoSerial); undoEnded = true; } catch { }
                 }
 
                 bool didRollback = false;
-                if (undoSerial > 0)
+                try
                 {
-                    try
-                    {
-                        didRollback = doc.Undo();
-                        doc.Views.Redraw();
-                    }
-                    catch { }
+                    didRollback = RollbackDocumentMutations(doc, beforeObjects, beforeGeomSnapshots, beforeAttrSnapshots);
                 }
+                catch { }
 
                 result.Ok = false;
                 result.RolledBack = didRollback;
@@ -244,12 +247,123 @@ namespace GhCopilot.Rhino.Host
             }
             finally
             {
+                if (undoSerial > 0 && !undoEnded)
+                {
+                    try { doc.EndUndoRecord(undoSerial); } catch { }
+                }
+                if (!doc.UndoRecordingEnabled)
+                {
+                    try { doc.UndoRecordingEnabled = true; } catch { }
+                }
                 foreach (GeometryBase unused in beforeGeomSnapshots.Values)
                 {
                     try { unused.Dispose(); } catch { }
                 }
                 beforeGeomSnapshots.Clear();
+                foreach (ObjectAttributes unusedAttr in beforeAttrSnapshots.Values)
+                {
+                    try { unusedAttr.Dispose(); } catch { }
+                }
+                beforeAttrSnapshots.Clear();
             }
+        }
+
+        /// <summary>
+        /// Deterministically rolls back only mutations introduced during the failed Python script execution.
+        /// Never calls raw <c>doc.Undo()</c>, so zero-mutation errors (like SyntaxError) never undo prior turns.
+        /// </summary>
+        private static bool RollbackDocumentMutations(
+            RhinoDoc doc,
+            Dictionary<Guid, uint> beforeObjects,
+            Dictionary<Guid, GeometryBase> beforeGeoms,
+            Dictionary<Guid, ObjectAttributes> beforeAttrs)
+        {
+            var currentSerials = new Dictionary<Guid, uint>();
+            var createdIds = new List<Guid>();
+            var modifiedIds = new List<Guid>();
+
+            foreach (RhinoObject obj in doc.Objects)
+            {
+                if (obj == null || obj.IsDeleted) continue;
+                currentSerials[obj.Id] = obj.RuntimeSerialNumber;
+                if (!beforeObjects.TryGetValue(obj.Id, out uint oldSerial))
+                {
+                    createdIds.Add(obj.Id);
+                }
+                else if (oldSerial != obj.RuntimeSerialNumber)
+                {
+                    modifiedIds.Add(obj.Id);
+                }
+            }
+
+            var deletedIds = new List<Guid>();
+            foreach (Guid prevId in beforeObjects.Keys)
+            {
+                if (!currentSerials.ContainsKey(prevId))
+                {
+                    deletedIds.Add(prevId);
+                }
+            }
+
+            if (createdIds.Count == 0 && modifiedIds.Count == 0 && deletedIds.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (Guid cid in createdIds)
+            {
+                try { doc.Objects.Delete(cid, quiet: true); } catch { }
+            }
+
+            foreach (Guid mid in modifiedIds)
+            {
+                try
+                {
+                    if (beforeGeoms.TryGetValue(mid, out GeometryBase? origGeom) && origGeom != null)
+                    {
+                        GeometryBase? dup = origGeom.Duplicate();
+                        if (dup != null) ReplaceGeometryByConcreteType(doc, mid, dup);
+                    }
+                    if (beforeAttrs.TryGetValue(mid, out ObjectAttributes? origAttr) && origAttr != null)
+                    {
+                        doc.Objects.ModifyAttributes(mid, origAttr.Duplicate(), true);
+                    }
+                }
+                catch { }
+            }
+
+            foreach (Guid did in deletedIds)
+            {
+                try
+                {
+                    if (beforeGeoms.TryGetValue(did, out GeometryBase? origGeom) && origGeom != null)
+                    {
+                        GeometryBase? dup = origGeom.Duplicate();
+                        if (dup != null)
+                        {
+                            ObjectAttributes? attrCopy = beforeAttrs.TryGetValue(did, out ObjectAttributes? origAttr) && origAttr != null
+                                ? origAttr.Duplicate()
+                                : null;
+                            doc.Objects.Add(dup, attrCopy);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            doc.Views?.Redraw();
+            return true;
+        }
+
+        private static bool ReplaceGeometryByConcreteType(RhinoDoc doc, Guid id, GeometryBase geom)
+        {
+            if (geom is Brep b) return doc.Objects.Replace(id, b);
+            if (geom is Curve c) return doc.Objects.Replace(id, c);
+            if (geom is Mesh m) return doc.Objects.Replace(id, m);
+            if (geom is Extrusion ext) return doc.Objects.Replace(id, ext);
+            if (geom is Surface s) return doc.Objects.Replace(id, s);
+            if (geom is SubD sd) return doc.Objects.Replace(id, sd);
+            return false;
         }
     }
 }

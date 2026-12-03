@@ -749,6 +749,36 @@ namespace GhCopilot.Tests
             }
         }
 
+        [Fact]
+        public void RhinoPythonSafetyValidator_BlocksUndoStackTamperingAndAllowsNormalGeometry()
+        {
+            string[] blockedSnippets =
+            {
+                "sc.doc.Undo()",
+                "doc.Redo()",
+                "doc.BeginUndoRecord('x')",
+                "doc.EndUndoRecord(1)",
+                "doc.ClearUndoRecords(True)",
+                "doc.UndoRecordingEnabled = False",
+                "Rhino.RhinoApp.RunScript('_Undo', False)",
+                "rs.Command('_Redo')"
+            };
+
+            foreach (string snippet in blockedSnippets)
+            {
+                RhinoPythonValidationResult blocked = RhinoPythonSafetyValidator.Validate(snippet);
+                Assert.False(blocked.IsAllowed, $"Expected snippet to be blocked: {snippet}");
+                Assert.NotEmpty(blocked.BlockedReasons);
+            }
+
+            string cleanChairScript =
+                "import Rhino.Geometry as rg\n" +
+                "box = rg.Box(rg.Plane.WorldXY, rg.Interval(0, 440), rg.Interval(0, 490), rg.Interval(0, 450))\n" +
+                "sc.doc.Objects.AddBrep(box.ToBrep())\n";
+            RhinoPythonValidationResult allowed = RhinoPythonSafetyValidator.Validate(cleanChairScript);
+            Assert.True(allowed.IsAllowed, string.Join("; ", allowed.BlockedReasons));
+        }
+
         private static void AssertNoEmptyObjectProperties(JsonElement el)
         {
             if (el.ValueKind == JsonValueKind.Object)

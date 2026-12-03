@@ -280,7 +280,8 @@ namespace GhCopilot.Rhino.Host
                         {
                             RhinoApp.InvokeOnUiThread((Action)(() =>
                             {
-                                runRes = RhinoLiveScriptManager.SaveAndRun(RhinoDoc.ActiveDoc, def);
+                                runRes = RhinoCommandScope.ExecuteInRhinoCommand(doc =>
+                                    RhinoLiveScriptManager.SaveAndRun(doc, def));
                             }));
                         }
                     }
@@ -308,7 +309,8 @@ namespace GhCopilot.Rhino.Host
                         }
                         RhinoApp.InvokeOnUiThread((Action)(() =>
                         {
-                            runRes = RhinoLiveScriptManager.UpdateAndRun(RhinoDoc.ActiveDoc, id, updates, modUpdates, pausedVal);
+                            runRes = RhinoCommandScope.ExecuteInRhinoCommand(doc =>
+                                RhinoLiveScriptManager.UpdateAndRun(doc, id, updates, modUpdates, pausedVal));
                         }));
                     }
                 }
@@ -351,7 +353,8 @@ namespace GhCopilot.Rhino.Host
                     bool delGeom = !root.TryGetProperty("deleteGeometry", out JsonElement dgEl) || dgEl.ValueKind != JsonValueKind.False;
                     RhinoApp.InvokeOnUiThread((Action)(() =>
                     {
-                        deleted = RhinoLiveScriptManager.Delete(RhinoDoc.ActiveDoc, id, delGeom, out delObjs);
+                        deleted = RhinoCommandScope.ExecuteInRhinoCommand(doc =>
+                            RhinoLiveScriptManager.Delete(doc, id, delGeom, out delObjs));
                     }));
                 }
                 catch { }
@@ -696,7 +699,10 @@ namespace GhCopilot.Rhino.Host
                 RhinoBlockAuditReport blkReport = new RhinoBlockAuditReport();
                 RhinoApp.InvokeOnUiThread((Action)(() =>
                 {
-                    blkReport = RhinoBlockOrganizerService.AuditOrOrganize(RhinoDoc.ActiveDoc, applyOrg, purgeUnused, routeLayers);
+                    blkReport = applyOrg
+                        ? RhinoCommandScope.ExecuteInRhinoCommand(doc =>
+                            RhinoBlockOrganizerService.AuditOrOrganize(doc, applyOrg, purgeUnused, routeLayers))
+                        : RhinoBlockOrganizerService.AuditOrOrganize(RhinoDoc.ActiveDoc, applyOrg, purgeUnused, routeLayers);
                 }));
                 string blkJson = JsonSerializer.Serialize(blkReport);
                 return new HeadlessPromptResponse

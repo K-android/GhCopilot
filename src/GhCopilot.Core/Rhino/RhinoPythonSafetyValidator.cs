@@ -38,7 +38,11 @@ namespace GhCopilot.Core.Rhino
             (new Regex(@"(?<![A-Za-z0-9_\.])(?:eval|exec|__import__|compile)\s*\(", RegexOptions.Compiled),
                 "Dynamic code execution (eval/exec/__import__/compile) is blocked."),
             (new Regex(@"\bopen\s*\([^)]*,\s*['""][^'""]*[wa\+x]", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-                "Writing files via open() is blocked inside geometry scripts.")
+                "Writing files via open() is blocked inside geometry scripts."),
+            (new Regex(@"\.\s*(?:Undo|Redo|BeginUndoRecord|EndUndoRecord|ClearUndoRecords)\s*\(|\bUndoRecordingEnabled\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+                "Manipulating Rhino's undo/redo stack (Undo/Redo/BeginUndoRecord/EndUndoRecord/ClearUndoRecords/UndoRecordingEnabled) inside generated scripts is blocked — Mantis manages Rhino command undo automatically."),
+            (new Regex(@"\b(?:RhinoApp\s*\.\s*RunScript|rs\s*\.\s*Command)\s*\([^)]*(?:_?Undo|_?Redo|ClearUndo)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+                "Running Rhino Undo/Redo command macros inside generated scripts is blocked — Mantis manages undo automatically.")
         };
 
         public static RhinoPythonValidationResult Validate(string? code)

@@ -140,11 +140,8 @@ namespace GhCopilot.Rhino.Host
             RhinoExecutionResult? exec = null;
             RhinoApp.InvokeOnUiThread((Action)(() =>
             {
-                RhinoDoc? doc = RhinoDoc.ActiveDoc;
-                if (doc != null)
-                {
-                    exec = _executor.SpawnDemoScene(doc);
-                }
+                exec = RhinoCommandScope.ExecuteInRhinoCommand(doc =>
+                    doc != null ? _executor.SpawnDemoScene(doc) : null);
             }));
 
             RhinoStateChanged?.Invoke(this, EventArgs.Empty);
@@ -182,14 +179,15 @@ namespace GhCopilot.Rhino.Host
             string? docError = null;
             RhinoApp.InvokeOnUiThread((Action)(() =>
             {
-                RhinoDoc? doc = RhinoDoc.ActiveDoc;
-                if (doc is null)
+                exec = RhinoCommandScope.ExecuteInRhinoCommand(doc =>
                 {
-                    docError = "No active Rhino document is open.";
-                    return;
-                }
-
-                exec = _executor.Execute(doc, plan);
+                    if (doc is null)
+                    {
+                        docError = "No active Rhino document is open.";
+                        return (RhinoExecutionResult?)null;
+                    }
+                    return _executor.Execute(doc, plan);
+                });
             }));
 
             RhinoStateChanged?.Invoke(this, EventArgs.Empty);
@@ -688,11 +686,11 @@ namespace GhCopilot.Rhino.Host
                 }
 
                 ReportStage($"⚡ Applying {validPlan.Ops.Count} operation(s) directly to Rhino...");
-                (RhinoExecutionResult execResult, RhinoViewportSnapshot afterViewport) = await InvokeOnUiAsync(() =>
+                (RhinoExecutionResult execResult, RhinoViewportSnapshot afterViewport) = await InvokeInCommandOnUiAsync(doc =>
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    RhinoDoc? doc = RhinoDoc.ActiveDoc ?? throw new InvalidOperationException("Active Rhino document is unavailable.");
-                    RhinoExecutionResult exec = _executor.Execute(doc, validPlan);
+                    RhinoDoc liveDoc = doc ?? throw new InvalidOperationException("Active Rhino document is unavailable.");
+                    RhinoExecutionResult exec = _executor.Execute(liveDoc, validPlan);
                     RhinoViewportSnapshot after = RhinoViewportInspector.InspectActiveDoc(captureImage: captureAfterImage);
                     return (exec, after);
                 }).ConfigureAwait(false);
@@ -1057,10 +1055,9 @@ namespace GhCopilot.Rhino.Host
                         }
 
                         ReportStage($"🐍 Running RhinoCommon script: {description}...");
-                        (RhinoPythonRunResult pyRes, string? autoBak) = await InvokeOnUiAsync(() =>
+                        (RhinoPythonRunResult pyRes, string? autoBak) = await InvokeInCommandOnUiAsync(liveDoc =>
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            RhinoDoc? liveDoc = RhinoDoc.ActiveDoc;
                             string? bak = string.IsNullOrWhiteSpace(backupFilePath) && liveDoc != null
                                 ? RhinoActionExecutor.TryCreateAutoBackup3dm(liveDoc)
                                 : null;
@@ -1146,10 +1143,9 @@ namespace GhCopilot.Rhino.Host
                         }
 
                         ReportStage($"🎛️ Building Live Script '{lsDef.Title}'...");
-                        (LiveScriptRunResult lsRes, string? autoBak) = await InvokeOnUiAsync(() =>
+                        (LiveScriptRunResult lsRes, string? autoBak) = await InvokeInCommandOnUiAsync(liveDoc =>
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            RhinoDoc? liveDoc = RhinoDoc.ActiveDoc;
                             string? bak = string.IsNullOrWhiteSpace(backupFilePath) && liveDoc != null
                                 ? RhinoActionExecutor.TryCreateAutoBackup3dm(liveDoc)
                                 : null;
@@ -1267,9 +1263,13 @@ namespace GhCopilot.Rhino.Host
 
                         if (applyFixes) anyExecutionAttempted = true;
                         ReportStage(applyFixes ? "🧹 Cleaning messy Rhino model..." : "🔎 Auditing Rhino model for cleanup issues...");
-                        RhinoCleanupReport cleanReport = await InvokeOnUiAsync(() =>
-                            RhinoModelCleanupService.AuditOrClean(
-                                RhinoDoc.ActiveDoc, applyFixes, remDup, remSliver, healOpen, autoLayer, purgeEmpty)).ConfigureAwait(false);
+                        RhinoCleanupReport cleanReport = applyFixes
+                            ? await InvokeInCommandOnUiAsync(liveDoc =>
+                                RhinoModelCleanupService.AuditOrClean(
+                                    liveDoc, applyFixes, remDup, remSliver, healOpen, autoLayer, purgeEmpty)).ConfigureAwait(false)
+                            : await InvokeOnUiAsync(() =>
+                                RhinoModelCleanupService.AuditOrClean(
+                                    RhinoDoc.ActiveDoc, applyFixes, remDup, remSliver, healOpen, autoLayer, purgeEmpty)).ConfigureAwait(false);
 
                         if (string.IsNullOrWhiteSpace(backupFilePath) && !string.IsNullOrWhiteSpace(cleanReport.BackupFilePath))
                         {
@@ -1607,8 +1607,11 @@ namespace GhCopilot.Rhino.Host
                         catch { }
 
                         ReportStage(stampBase ? "🏷️ Stamping BIM round-trip sync baseline..." : "🔄 Inspecting BIM round-trip sync metadata & drift...");
-                        string syncJson = await InvokeOnUiAsync(() =>
-                            RhinoBimSyncInspector.InspectOrStampJson(RhinoDoc.ActiveDoc, selOnly, stampBase)).ConfigureAwait(false);
+                        string syncJson = stampBase
+                            ? await InvokeInCommandOnUiAsync(liveDoc =>
+                                RhinoBimSyncInspector.InspectOrStampJson(liveDoc, selOnly, stampBase)).ConfigureAwait(false)
+                            : await InvokeOnUiAsync(() =>
+                                RhinoBimSyncInspector.InspectOrStampJson(RhinoDoc.ActiveDoc, selOnly, stampBase)).ConfigureAwait(false);
 
                         toolResults.Add(new LlmToolResult
                         {
@@ -1759,10 +1762,10 @@ namespace GhCopilot.Rhino.Host
                         }
 
                         ReportStage($"🧱 Building editable 3D blockout '{specVal.Spec.Name}' ({specVal.Spec.Components.Count} parts)...");
-                        (RhinoExecutionResult exec, int invalidCount, int openBreps) = await InvokeOnUiAsync(() =>
+                        (RhinoExecutionResult exec, int invalidCount, int openBreps) = await InvokeInCommandOnUiAsync(liveDoc =>
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            RhinoDoc doc = RhinoDoc.ActiveDoc ?? throw new InvalidOperationException("Active Rhino document is unavailable.");
+                            RhinoDoc doc = liveDoc ?? throw new InvalidOperationException("Active Rhino document is unavailable.");
                             RhinoExecutionResult res = _executor.Execute(doc, compiledPlan);
                             (int inv, int open, _) = MeasureDocGeometryHealth(doc);
                             return (res, inv, open);
@@ -1868,10 +1871,10 @@ namespace GhCopilot.Rhino.Host
 
                         ReportStage($"⚡ Executing {parsedPlan.Ops.Count} Rhino operation(s)...");
                         bool runDryFirst = RhinoActionExecutor.ShouldAutoBackup(parsedPlan);
-                        (RhinoExecutionResult exec, int invalidCount, int openBreps, string dryMsg) = await InvokeOnUiAsync(() =>
+                        (RhinoExecutionResult exec, int invalidCount, int openBreps, string dryMsg) = await InvokeInCommandOnUiAsync(liveDoc =>
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            RhinoDoc doc = RhinoDoc.ActiveDoc ?? throw new InvalidOperationException("Active Rhino document is unavailable.");
+                            RhinoDoc doc = liveDoc ?? throw new InvalidOperationException("Active Rhino document is unavailable.");
                             string simText = runDryFirst ? _executor.DryRunInHeadlessDoc(doc, parsedPlan) : string.Empty;
                             RhinoExecutionResult res = _executor.Execute(doc, parsedPlan);
                             (int inv, int open, _) = MeasureDocGeometryHealth(doc);
@@ -2178,7 +2181,7 @@ namespace GhCopilot.Rhino.Host
                 "3. PICK THE RIGHT EXECUTION TOOL:\n" +
                 "   - Use 'execute_rhino_ops' for clean primitives, simple transforms, layers, naming, colors, viewport operations, AND standalone local file authoring/loading ('export_to_3dm', 'import_3dm', 'save_python_script', 'save_gh_file', 'open_gh_file'). When the user asks to save/export locally without a full path, omit filePath or pass just a filename to save safely into %LOCALAPPDATA%\\BIMCommandCenter\\exports\\.\n" +
                 "   - Use 'build_from_image_spec' for rebuilding isolated hard-surface objects from attached reference images into editable primitives (box/cylinder/sphere/cone/pipe with absolute coordinates) — read 'image-to-rhino' skill references first and limit visual iterations to 2 passes.\n" +
-                "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). Call 'lookup_rhino_api' before writing non-trivial RhinoCommon methods so signatures match the loaded Rhino version. In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), and print concise counts/diagnostics.\n" +
+                "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). Call 'lookup_rhino_api' before writing non-trivial RhinoCommon methods so signatures match the loaded Rhino version. In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), never call doc.Undo(), doc.Redo(), or modify UndoRecordingEnabled inside Python scripts (Mantis wraps edits in native Rhino commands automatically), and print concise counts/diagnostics.\n" +
                 "   - Use 'save_live_script' whenever the user asks for a 'Live Script', reusable parametric .3dm assembly/frame with sliders, or edits parameters of an existing Live Script. Inside Live Script code, read values directly from pre-injected PARAMS dict / named parameter variables (never hardcode slider defaults) so sliders regenerate cleanly inside the .3dm.\n" +
                 "   - Use 'bake_grasshopper_to_rhino' to bake Grasshopper geometry into Rhino across 3 scopes ('selected', 'connected', 'document') with optional BIM discipline auto-layering or explicit target layer.\n" +
                 "   - Use 'cleanup_rhino_model' to audit (applyFixes=false) or clean (applyFixes=true) messy models (duplicates, micro-slivers, open Breps, Default-layer routing, empty layers).\n" +
@@ -2299,6 +2302,9 @@ namespace GhCopilot.Rhino.Host
             }));
             return tcs.Task;
         }
+
+        private static Task<T> InvokeInCommandOnUiAsync<T>(Func<RhinoDoc?, T> func)
+            => InvokeOnUiAsync(() => RhinoCommandScope.ExecuteInRhinoCommand(func));
 
         private void ReportStage(string thought)
         {

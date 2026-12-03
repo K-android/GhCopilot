@@ -659,7 +659,13 @@ namespace GhCopilot.Gh.Host
                     }
 
                     var layerSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    uint undoSerial = rdoc.BeginUndoRecord($"Mantis GH Bake ({normScope})");
+                    if (!rdoc.UndoRecordingEnabled)
+                    {
+                        rdoc.UndoRecordingEnabled = true;
+                    }
+                    uint undoSerial = !global::Rhino.Commands.Command.InCommand()
+                        ? rdoc.BeginUndoRecord($"Mantis GH Bake ({normScope})")
+                        : 0;
                     try
                     {
                         foreach (var bakeObj in bakeTargets)
@@ -699,6 +705,7 @@ namespace GhCopilot.Gh.Host
                     finally
                     {
                         if (undoSerial > 0) rdoc.EndUndoRecord(undoSerial);
+                        if (!rdoc.UndoRecordingEnabled) rdoc.UndoRecordingEnabled = true;
                     }
 
                     result.BakedCount = result.BakedObjectIds.Count;

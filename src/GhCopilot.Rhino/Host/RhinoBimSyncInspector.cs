@@ -46,8 +46,9 @@ namespace GhCopilot.Rhino.Host
                 }
             }
 
+            if (!doc.UndoRecordingEnabled) doc.UndoRecordingEnabled = true;
             uint undoSerial = 0;
-            if (stampBaseline && targetObjs.Count > 0)
+            if (stampBaseline && targetObjs.Count > 0 && !global::Rhino.Commands.Command.InCommand())
             {
                 undoSerial = doc.BeginUndoRecord("Mantis: Stamp BIM Round-Trip Sync Baseline");
             }
@@ -161,6 +162,10 @@ namespace GhCopilot.Rhino.Host
                 if (undoSerial > 0)
                 {
                     doc.EndUndoRecord(undoSerial);
+                }
+                if (!doc.UndoRecordingEnabled)
+                {
+                    doc.UndoRecordingEnabled = true;
                 }
             }
 

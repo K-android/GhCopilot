@@ -125,7 +125,10 @@ namespace GhCopilot.Rhino.Host
                 };
             }
 
-            uint undoSerial = doc.BeginUndoRecord("Mantis LiveScript: " + def.Title);
+            if (!doc.UndoRecordingEnabled) doc.UndoRecordingEnabled = true;
+            bool manageUndo = !global::Rhino.Commands.Command.InCommand();
+            uint undoSerial = manageUndo ? doc.BeginUndoRecord("Mantis LiveScript: " + def.Title) : 0;
+            var deletedBackups = new List<(GeometryBase Geom, global::Rhino.DocObjects.ObjectAttributes? Attrs)>();
             try
             {
                 // Preserve existing layer index if geometry already lived on a specific custom layer
@@ -147,7 +150,17 @@ namespace GhCopilot.Rhino.Host
 
                 foreach (RhinoObject oldObj in toDelete)
                 {
-                    doc.Objects.Delete(oldObj, quiet: true);
+                    GeometryBase? gDup = oldObj.Geometry?.Duplicate();
+                    global::Rhino.DocObjects.ObjectAttributes? aDup = oldObj.Attributes?.Duplicate();
+                    if (doc.Objects.Delete(oldObj, quiet: true) && gDup != null)
+                    {
+                        deletedBackups.Add((gDup, aDup));
+                    }
+                    else
+                    {
+                        gDup?.Dispose();
+                        aDup?.Dispose();
+                    }
                 }
 
                 string fullPython = LiveScriptCodec.BuildExecutablePython(def);
@@ -159,12 +172,16 @@ namespace GhCopilot.Rhino.Host
 
                 if (!pyRes.Ok)
                 {
-                    if (undoSerial > 0)
+                    foreach (var (gDup, aDup) in deletedBackups)
                     {
-                        doc.EndUndoRecord(undoSerial);
-                        undoSerial = 0;
-                        doc.Undo();
+                        try
+                        {
+                            GeometryBase? restoreGeom = gDup.Duplicate();
+                            if (restoreGeom != null) doc.Objects.Add(restoreGeom, aDup?.Duplicate());
+                        }
+                        catch { }
                     }
+                    doc.Views?.Redraw();
                     return new LiveScriptRunResult
                     {
                         Ok = false,
@@ -251,6 +268,12 @@ namespace GhCopilot.Rhino.Host
             finally
             {
                 if (undoSerial > 0) doc.EndUndoRecord(undoSerial);
+                if (!doc.UndoRecordingEnabled) doc.UndoRecordingEnabled = true;
+                foreach (var (gDup, aDup) in deletedBackups)
+                {
+                    try { gDup.Dispose(); } catch { }
+                    try { aDup?.Dispose(); } catch { }
+                }
             }
         }
 
@@ -444,7 +467,10 @@ namespace GhCopilot.Rhino.Host
             if (doc is null || string.IsNullOrWhiteSpace(scriptId)) return false;
 
             string safeId = LiveScriptCodec.MakeSafeId(scriptId);
-            uint undoSerial = doc.BeginUndoRecord("Mantis Delete LiveScript: " + safeId);
+            if (!doc.UndoRecordingEnabled) doc.UndoRecordingEnabled = true;
+            uint undoSerial = !global::Rhino.Commands.Command.InCommand()
+                ? doc.BeginUndoRecord("Mantis Delete LiveScript: " + safeId)
+                : 0;
             try
             {
                 doc.Strings.Delete(LiveScriptCodec.DocKeyPrefix + safeId);
@@ -472,6 +498,7 @@ namespace GhCopilot.Rhino.Host
             finally
             {
                 if (undoSerial > 0) doc.EndUndoRecord(undoSerial);
+                if (!doc.UndoRecordingEnabled) doc.UndoRecordingEnabled = true;
             }
         }
 

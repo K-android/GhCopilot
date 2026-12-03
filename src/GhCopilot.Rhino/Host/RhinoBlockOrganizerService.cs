@@ -151,7 +151,10 @@ namespace GhCopilot.Rhino.Host
             report.BackupFilePath = RhinoActionExecutor.TryCreateAutoBackup3dm(doc) ?? string.Empty;
 
             int fixedCount = 0;
-            uint undoSerial = doc.BeginUndoRecord("Mantis Organize Blocks & Layers");
+            if (!doc.UndoRecordingEnabled) doc.UndoRecordingEnabled = true;
+            uint undoSerial = !global::Rhino.Commands.Command.InCommand()
+                ? doc.BeginUndoRecord("Mantis Organize Blocks & Layers")
+                : 0;
             try
             {
                 if (routeBlocksToLayers)
@@ -200,6 +203,7 @@ namespace GhCopilot.Rhino.Host
             finally
             {
                 if (undoSerial > 0) doc.EndUndoRecord(undoSerial);
+                if (!doc.UndoRecordingEnabled) doc.UndoRecordingEnabled = true;
             }
 
             report.FixedCount = fixedCount;

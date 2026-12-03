@@ -106,7 +106,7 @@ namespace GhCopilot.Rhino.Host
             bool undone = false;
             if (doc != null)
             {
-                undone = doc.Undo();
+                undone = RhinoCommandScope.RunNativeUndo(doc);
                 doc.Views?.Redraw();
             }
 

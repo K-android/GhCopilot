@@ -80,7 +80,7 @@ namespace GhCopilot.Rhino.Host
                 return false;
             }
 
-            bool undone = doc.Undo();
+            bool undone = RhinoCommandScope.RunNativeUndo(doc);
             if (undone)
             {
                 CanUndoLastTurn = false;
@@ -126,7 +126,14 @@ namespace GhCopilot.Rhino.Host
                 result.BackupFilePath = TryCreateAutoBackup3dm(doc) ?? string.Empty;
             }
 
-            uint undoSerial = doc.BeginUndoRecord("GH Copilot: Direct Rhino Action");
+            if (!isDryRun && !doc.UndoRecordingEnabled)
+            {
+                doc.UndoRecordingEnabled = true;
+            }
+
+            uint undoSerial = (!isDryRun && !global::Rhino.Commands.Command.InCommand())
+                ? doc.BeginUndoRecord("GH Copilot: Direct Rhino Action")
+                : 0;
             try
             {
                 foreach (RhinoActionOp op in plan.Ops)
@@ -160,7 +167,7 @@ namespace GhCopilot.Rhino.Host
                     _lastCreatedIds.AddRange(turnCreatedIds);
                 }
 
-                if (!isDryRun && result.MadeDocumentChanges && undoSerial > 0)
+                if (!isDryRun && result.MadeDocumentChanges)
                 {
                     CanUndoLastTurn = true;
                 }
@@ -170,6 +177,10 @@ namespace GhCopilot.Rhino.Host
                 if (undoSerial > 0)
                 {
                     doc.EndUndoRecord(undoSerial);
+                }
+                if (!isDryRun && !doc.UndoRecordingEnabled)
+                {
+                    doc.UndoRecordingEnabled = true;
                 }
                 if (!isDryRun)
                 {
