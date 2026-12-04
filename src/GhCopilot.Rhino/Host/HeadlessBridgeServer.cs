@@ -1378,7 +1378,8 @@ namespace GhCopilot.Rhino.Host
                 SavedFilePaths = resp.SavedFilePaths ?? new System.Collections.Generic.List<string>(),
                 DryRunSummary = resp.DryRunSummary ?? string.Empty,
                 LiveScriptJson = resp.LiveScriptJson,
-                CreatedObjectIds = resp.CreatedObjectIds ?? new System.Collections.Generic.List<string>()
+                CreatedObjectIds = resp.CreatedObjectIds ?? new System.Collections.Generic.List<string>(),
+                SuggestedNextSteps = resp.SuggestedNextSteps ?? new System.Collections.Generic.List<string>()
             };
 
             if (!resp.IsSuccess && !string.IsNullOrWhiteSpace(resp.StatusLine))

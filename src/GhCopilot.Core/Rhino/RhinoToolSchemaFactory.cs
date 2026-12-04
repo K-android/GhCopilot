@@ -560,6 +560,12 @@ namespace GhCopilot.Core.Rhino
                             {
                                 type = "string",
                                 description = "Clear, concise summary of what was created, modified, or inspected in Rhino."
+                            },
+                            suggestedNextSteps = new
+                            {
+                                type = "array",
+                                items = new { type = "string" },
+                                description = "Optional 2-3 concise, concrete follow-up actions the user could run next after an open-ended modeling, parametric, or multi-step task (tailored to the geometry just created/edited). Omit for trivial single-fact lookups."
                             }
                         },
                         required = new[] { "summary" }

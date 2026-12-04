@@ -34,6 +34,7 @@ namespace GhCopilot.Core.Host
         public string DryRunSummary { get; set; } = string.Empty;
         public string? LiveScriptJson { get; set; }
         public List<string> CreatedObjectIds { get; set; } = new List<string>();
+        public List<string> SuggestedNextSteps { get; set; } = new List<string>();
     }
 
     public sealed class GhOrganizeResult

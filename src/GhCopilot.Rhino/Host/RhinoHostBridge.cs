@@ -842,6 +842,7 @@ namespace GhCopilot.Rhino.Host
             var addedPreviewGeoms = new List<global::Rhino.Geometry.GeometryBase>();
             var removedPreviewGeoms = new List<global::Rhino.Geometry.GeometryBase>();
             string? finishedSummary = null;
+            var finishedNextSteps = new List<string>();
             string? userChoiceJson = null;
             bool anyExecutionAttempted = false;
             RhinoExecutionResult? lastExecResult = null;
@@ -940,6 +941,7 @@ namespace GhCopilot.Rhino.Host
                     if (string.Equals(toolName, RhinoToolSchemaFactory.ToolFinishWithResponse, StringComparison.OrdinalIgnoreCase))
                     {
                         finishedSummary = ReadSummaryField(call.ArgumentsJson, turnResult.Text);
+                        finishedNextSteps = ReadStringListField(call.ArgumentsJson, "suggestedNextSteps");
                         toolResults.Add(new LlmToolResult
                         {
                             CallId = call.Id,
@@ -2153,7 +2155,8 @@ namespace GhCopilot.Rhino.Host
                 SavedFilePaths = savedFilePaths,
                 DryRunSummary = dryRunSummary,
                 LiveScriptJson = lastLiveScriptJson,
-                CreatedObjectIds = createdObjectIds
+                CreatedObjectIds = createdObjectIds,
+                SuggestedNextSteps = finishedNextSteps
             });
         }
 
@@ -2189,7 +2192,7 @@ namespace GhCopilot.Rhino.Host
                 "   - Use 'navigate_grasshopper_canvas' to inspect the Canvas Map ('inspect' groups/doors/components) or jump/pan/zoom/focus a GH node, group, or door ('focus'), and 'capture_grasshopper_canvas' to visually inspect the open GH canvas layout.\n" +
                 "4. CLOSED-LOOP TOPOLOGY + VISUAL SELF-VERIFICATION: Inspect returned created/modified/deleted counts, stdout, invalidGeometryCount/openBrepCount, AND the attached post-edit viewport render (or call 'capture_rhino_viewport' with mode='current' or mode='framed_objects'). Visually confirm that the edit actually solved the problem (e.g. no protruding walls remain, cuts are clean). If anything looks wrong, rolled back, or left invalid/open geometry, diagnose why and fix it autonomously before finishing. Never stop mid-task expecting the user to type 'continue'." +
                 mcpHint + "\n" +
-                "5. FINISH CLEANLY: Once both topology and visual render look right, call 'finish_with_response' with a concise summary of what was inspected, modified, and verified (or 'ask_user_options' if a user decision is needed).";
+                "5. FINISH CLEANLY & SUGGEST NEXT MOVES: Once both topology and visual render look right, call 'finish_with_response' with a concise summary of what was inspected, modified, and verified (or 'ask_user_options' if a user decision is needed). For open-ended modeling, parametric, cleanup, or multi-step tasks, also populate 'suggestedNextSteps' with 2-3 concrete, model-specific follow-up actions the user could run next (e.g. panelizing/thickening a surface, adding structural ribs, running model cleanup, baking to layers, or syncing to Revit). Omit 'suggestedNextSteps' for trivial single-fact lookups.";
         }
 
         private static string FormatUserOptionsAsMarkdown(string argsJson, string fallbackText)
@@ -2327,6 +2330,33 @@ namespace GhCopilot.Rhino.Host
             Session.LastMessages.AddRange(response.ValidatorWarnings);
             Session.LastMessages.AddRange(response.RuntimeMessages);
             return response;
+        }
+
+        private static List<string> ReadStringListField(string? argsJson, string fieldName)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrWhiteSpace(argsJson) || string.IsNullOrWhiteSpace(fieldName)) return result;
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(argsJson!);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty(fieldName, out JsonElement arr) &&
+                    arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement item in arr.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String)
+                        {
+                            string s = (item.GetString() ?? string.Empty).Trim();
+                            if (!string.IsNullOrWhiteSpace(s) && !result.Contains(s))
+                                result.Add(s);
+                            if (result.Count >= 4) break;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return result;
         }
 
         private static CopilotGenerationResponse FailureResponse(string statusLine)

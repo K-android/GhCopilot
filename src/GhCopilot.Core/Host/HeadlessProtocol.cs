@@ -118,6 +118,9 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("createdObjectIds")]
         public List<string> CreatedObjectIds { get; set; } = new List<string>();
+
+        [JsonPropertyName("suggestedNextSteps")]
+        public List<string> SuggestedNextSteps { get; set; } = new List<string>();
     }
 
     public sealed class HeadlessEndpointInfo
