@@ -32,8 +32,11 @@ namespace GhCopilot.Rhino.Host
 
         private readonly int _pid;
         private readonly string _pipeName;
+        private readonly object _loopLock = new object();
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private Task? _listenTask;
+        private Task? _watchdogTask;
+        private bool _powerSubscribed;
         private bool _disposed;
 
         public HeadlessBridgeServer()
@@ -45,15 +48,100 @@ namespace GhCopilot.Rhino.Host
 
         public string PipeName => _pipeName;
 
+        public bool IsHealthy
+        {
+            get
+            {
+                if (_disposed || _cts.IsCancellationRequested) return false;
+                Task? t = _listenTask;
+                return t != null && !t.IsCompleted && !t.IsFaulted && !t.IsCanceled;
+            }
+        }
+
         public void Start()
         {
-            if (_disposed || _listenTask != null)
+            lock (_loopLock)
             {
-                return;
-            }
+                if (_disposed) return;
 
-            PublishEndpointInfo();
-            _listenTask = Task.Run(() => ListenLoopAsync(_cts.Token));
+                PublishEndpointInfo();
+
+                if (_listenTask == null || _listenTask.IsCompleted || _listenTask.IsFaulted || _listenTask.IsCanceled)
+                {
+                    _listenTask = Task.Run(() => ListenLoopAsync(_cts.Token));
+                }
+
+                if (_watchdogTask == null || _watchdogTask.IsCompleted)
+                {
+                    _watchdogTask = Task.Run(() => WatchdogLoopAsync(_cts.Token));
+                }
+
+                if (!_powerSubscribed)
+                {
+                    try
+                    {
+                        Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+                        _powerSubscribed = true;
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        private void OnPowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+        {
+            if (_disposed || e == null || e.Mode != Microsoft.Win32.PowerModes.Resume) return;
+            try
+            {
+                StartupDiagnostics.Write("Windows resumed from sleep — refreshing Mantis headless endpoint.");
+                PublishEndpointInfo();
+                Start();
+            }
+            catch (Exception ex)
+            {
+                StartupDiagnostics.Write("PowerMode Resume refresh warning.", ex);
+            }
+        }
+
+        private async Task WatchdogLoopAsync(CancellationToken cancellationToken)
+        {
+            while (!cancellationToken.IsCancellationRequested && !_disposed)
+            {
+                try
+                {
+                    await Task.Delay(30000, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                if (_disposed || cancellationToken.IsCancellationRequested) break;
+
+                try
+                {
+                    string epPath = HeadlessEndpointDiscovery.GetEndpointFilePath(_pid);
+                    if (!File.Exists(epPath))
+                    {
+                        StartupDiagnostics.Write("Headless endpoint file missing on disk — re-publishing.");
+                        PublishEndpointInfo();
+                    }
+
+                    lock (_loopLock)
+                    {
+                        if (!_disposed && !cancellationToken.IsCancellationRequested &&
+                            (_listenTask == null || _listenTask.IsCompleted || _listenTask.IsFaulted || _listenTask.IsCanceled))
+                        {
+                            StartupDiagnostics.Write("Headless pipe listener exited unexpectedly — restarting.");
+                            _listenTask = Task.Run(() => ListenLoopAsync(_cts.Token));
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    StartupDiagnostics.Write("Headless watchdog iteration warning.", ex);
+                }
+            }
         }
 
         public void Dispose()
@@ -64,6 +152,15 @@ namespace GhCopilot.Rhino.Host
             }
 
             _disposed = true;
+            if (_powerSubscribed)
+            {
+                try
+                {
+                    Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+                }
+                catch { }
+                _powerSubscribed = false;
+            }
             try
             {
                 _cts.Cancel();
@@ -1406,7 +1503,7 @@ namespace GhCopilot.Rhino.Host
             return result;
         }
 
-        private void PublishEndpointInfo()
+        public void PublishEndpointInfo()
         {
             try
             {

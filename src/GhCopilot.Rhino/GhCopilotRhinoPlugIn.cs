@@ -33,8 +33,13 @@ namespace GhCopilot.Rhino
             {
                 try
                 {
-                    if (_headlessServer != null) return true;
                     if (!AppSettings.Load().EnableHeadlessBridge) return false;
+                    if (_headlessServer != null && _headlessServer.IsHealthy)
+                    {
+                        _headlessServer.PublishEndpointInfo();
+                        return true;
+                    }
+                    try { _headlessServer?.Dispose(); } catch { }
                     _headlessServer = new HeadlessBridgeServer();
                     _headlessServer.Start();
                     return true;
@@ -42,6 +47,29 @@ namespace GhCopilot.Rhino
                 catch (Exception headlessEx)
                 {
                     StartupDiagnostics.Write("Headless bridge initialization warning (panel will still register).", headlessEx);
+                    return false;
+                }
+            }
+        }
+
+        public bool RestartHeadlessServer()
+        {
+            lock (_headlessLock)
+            {
+                try
+                {
+                    if (!AppSettings.Load().EnableHeadlessBridge) return false;
+                    StartupDiagnostics.Write("RestartHeadlessServer requested — recycling Mantis headless pipe.");
+                    try { _headlessServer?.Dispose(); } catch { }
+                    _headlessServer = null;
+                    System.Threading.Thread.Sleep(120);
+                    _headlessServer = new HeadlessBridgeServer();
+                    _headlessServer.Start();
+                    return true;
+                }
+                catch (Exception headlessEx)
+                {
+                    StartupDiagnostics.Write("Headless bridge restart warning.", headlessEx);
                     return false;
                 }
             }
