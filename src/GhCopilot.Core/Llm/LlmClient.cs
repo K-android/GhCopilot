@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -460,7 +461,8 @@ namespace GhCopilot.Core.Llm
             TimeSpan? timeout = null,
             CancellationToken cancellationToken = default,
             string provider = "Gemini",
-            string? customEndpointUrl = null)
+            string? customEndpointUrl = null,
+            Action<string>? onTextDelta = null)
         {
             string cleanKey = SanitizeApiKey(apiKey);
             ValidateKeyAndModel(cleanKey, modelId, out string normalizedModel);
@@ -503,7 +505,8 @@ namespace GhCopilot.Core.Llm
                     tools,
                     effectiveTimeout,
                     customEndpointUrl,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    onTextDelta).ConfigureAwait(false);
             }
 
             stopwatch.Stop();
@@ -522,7 +525,8 @@ namespace GhCopilot.Core.Llm
             IReadOnlyList<LlmToolDeclaration> tools,
             TimeSpan timeout,
             string? customEndpointUrl,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Action<string>? onTextDelta = null)
         {
             string baseEndpoint = string.IsNullOrWhiteSpace(customEndpointUrl) ? _baseUrl : customEndpointUrl!.TrimEnd('/');
             string url = $"{baseEndpoint}/models/{Uri.EscapeDataString(normalizedModelId)}:generateContent";
@@ -645,7 +649,7 @@ namespace GhCopilot.Core.Llm
                 var genCfg = new Dictionary<string, object>
                 {
                     ["temperature"] = 0.1,
-                    ["maxOutputTokens"] = 4096
+                    ["maxOutputTokens"] = 8192
                 };
                 if (useThinkingCap)
                     genCfg["thinkingConfig"] = new { thinkingBudget = thinkingBudget };
@@ -678,6 +682,28 @@ namespace GhCopilot.Core.Llm
             finally
             {
                 foreach (JsonDocument d in tempDocs) d.Dispose();
+            }
+
+            if (onTextDelta != null)
+            {
+                try
+                {
+                    return await SendGeminiToolTurnStreamAsync(
+                        apiKey,
+                        normalizedModelId,
+                        baseEndpoint,
+                        requestJson,
+                        SupportsGeminiThinkingBudget(normalizedModelId),
+                        timeout,
+                        cancellationToken,
+                        onTextDelta).ConfigureAwait(false);
+                }
+                catch (LlmApiException streamEx) when (streamEx.StatusCode == HttpStatusCode.BadRequest ||
+                                                       streamEx.StatusCode == HttpStatusCode.NotFound ||
+                                                       streamEx.StatusCode == HttpStatusCode.MethodNotAllowed)
+                {
+                    // Fall back cleanly to non-streaming :generateContent if a custom endpoint doesn't support SSE.
+                }
             }
 
             string responseBody;
@@ -894,7 +920,7 @@ namespace GhCopilot.Core.Llm
                 var payload = new Dictionary<string, object>
                 {
                     ["model"] = normalizedModelId,
-                    ["max_tokens"] = 4096,
+                    ["max_tokens"] = 8192,
                     ["temperature"] = 0.1,
                     ["system"] = systemInstruction ?? string.Empty,
                     ["messages"] = msgList
@@ -1079,7 +1105,7 @@ namespace GhCopilot.Core.Llm
                 bool isOpenAiReasoning = normalizedModelId.StartsWith("o1", StringComparison.OrdinalIgnoreCase) ||
                                          normalizedModelId.StartsWith("o3", StringComparison.OrdinalIgnoreCase) ||
                                          normalizedModelId.StartsWith("o4", StringComparison.OrdinalIgnoreCase);
-                payload[isOpenAiReasoning ? "max_completion_tokens" : "max_tokens"] = 4096;
+                payload[isOpenAiReasoning ? "max_completion_tokens" : "max_tokens"] = 8192;
 
                 if (tools != null && tools.Count > 0)
                 {
@@ -1803,6 +1829,261 @@ namespace GhCopilot.Core.Llm
             }
 
             return (FinalizeExtractedText(sb.ToString(), stripCodeFences, "Gemini"), promptTokens, responseTokens);
+        }
+
+        private async Task<LlmToolTurnResult> SendGeminiToolTurnStreamAsync(
+            string apiKey,
+            string normalizedModelId,
+            string baseEndpoint,
+            string requestJson,
+            bool hadThinkingConfig,
+            TimeSpan timeout,
+            CancellationToken cancellationToken,
+            Action<string>? onTextDelta)
+        {
+            string streamUrl = $"{baseEndpoint}/models/{Uri.EscapeDataString(normalizedModelId)}:streamGenerateContent?alt=sse";
+            string effectiveJson = requestJson;
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutCts.CancelAfter(timeout);
+
+                using var request = new HttpRequestMessage(HttpMethod.Post, streamUrl)
+                {
+                    Content = new StringContent(effectiveJson, Encoding.UTF8, "application/json")
+                };
+                request.Headers.Add("x-goog-api-key", apiKey);
+
+                HttpResponseMessage response;
+                try
+                {
+                    response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new LlmApiException(
+                        $"LLM API streaming request timed out after {timeout.TotalSeconds:F0}s.",
+                        statusCode: null,
+                        isTransient: true,
+                        innerException: ex);
+                }
+                catch (HttpRequestException ex)
+                {
+                    string detail = ex.InnerException != null && !string.IsNullOrWhiteSpace(ex.InnerException.Message)
+                        ? $"{ex.Message} ({ex.InnerException.Message})"
+                        : ex.Message;
+                    throw new LlmApiException(
+                        $"LLM API network error: {ScrubSecret(detail, apiKey)}",
+                        statusCode: null,
+                        isTransient: true,
+                        innerException: ex);
+                }
+
+                using (response)
+                {
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        string errBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        int code = (int)response.StatusCode;
+                        if (attempt == 0 && response.StatusCode == HttpStatusCode.BadRequest && hadThinkingConfig)
+                        {
+                            effectiveJson = StripThinkingConfigFromJson(requestJson);
+                            continue;
+                        }
+                        bool isTransient = code == 429 || code >= 500;
+                        string safeSnippet = ScrubSecret(Truncate(errBody, 400), apiKey);
+                        throw new LlmApiException(
+                            $"Gemini stream error HTTP {code} ({response.ReasonPhrase}): {safeSnippet}",
+                            response.StatusCode,
+                            isTransient);
+                    }
+
+                    using Stream stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+                    using CancellationTokenRegistration reg = timeoutCts.Token.Register(() =>
+                    {
+                        try { stream.Dispose(); } catch { }
+                    });
+                    using var reader = new StreamReader(stream, Encoding.UTF8);
+
+                    var lines = new List<string>();
+                    string? line;
+                    try
+                    {
+                        while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) != null)
+                        {
+                            timeoutCts.Token.ThrowIfCancellationRequested();
+                            if (string.IsNullOrWhiteSpace(line)) continue;
+                            string trimmed = line!.TrimStart();
+                            if (!trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) continue;
+                            string data = trimmed.Substring(5).Trim();
+                            if (string.IsNullOrWhiteSpace(data) || string.Equals(data, "[DONE]", StringComparison.OrdinalIgnoreCase))
+                                continue;
+
+                            // Invoke callback live as each SSE chunk arrives
+                            ExtractDeltaAndNotify(data, onTextDelta);
+                            lines.Add("data: " + data);
+                        }
+                    }
+                    catch (ObjectDisposedException ex) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        throw new LlmApiException(
+                            $"LLM API stream timed out after {timeout.TotalSeconds:F0}s.",
+                            statusCode: null,
+                            isTransient: true,
+                            innerException: ex);
+                    }
+                    catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        throw new LlmApiException(
+                            $"LLM API stream timed out after {timeout.TotalSeconds:F0}s.",
+                            statusCode: null,
+                            isTransient: true,
+                            innerException: ex);
+                    }
+
+                    return ParseGeminiSseLines(lines, onTextDelta: null);
+                }
+            }
+
+            throw new LlmApiException("Gemini streaming failed after fallback.");
+        }
+
+        private static void ExtractDeltaAndNotify(string chunkJson, Action<string>? onTextDelta)
+        {
+            if (onTextDelta == null || string.IsNullOrWhiteSpace(chunkJson)) return;
+            try
+            {
+                using JsonDocument chunkDoc = JsonDocument.Parse(chunkJson);
+                if (!chunkDoc.RootElement.TryGetProperty("candidates", out JsonElement cands) ||
+                    cands.ValueKind != JsonValueKind.Array || cands.GetArrayLength() == 0) return;
+                if (!cands[0].TryGetProperty("content", out JsonElement content) ||
+                    !content.TryGetProperty("parts", out JsonElement parts) ||
+                    parts.ValueKind != JsonValueKind.Array) return;
+                foreach (JsonElement part in parts.EnumerateArray())
+                {
+                    bool isThought = part.TryGetProperty("thought", out JsonElement thEl) && thEl.ValueKind == JsonValueKind.True;
+                    if (!isThought && part.TryGetProperty("text", out JsonElement txtEl) && txtEl.ValueKind == JsonValueKind.String)
+                    {
+                        string? delta = txtEl.GetString();
+                        if (!string.IsNullOrEmpty(delta))
+                        {
+                            try { onTextDelta(delta!); } catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static LlmToolTurnResult ParseGeminiSseLines(
+            IEnumerable<string> sseLines,
+            Action<string>? onTextDelta = null)
+        {
+            var result = new LlmToolTurnResult();
+            var sbText = new StringBuilder();
+            var allParts = new List<JsonElement>();
+            var tempDocs = new List<JsonDocument>();
+            int callSeq = 0;
+
+            try
+            {
+                foreach (string rawLine in sseLines ?? Array.Empty<string>())
+                {
+                    if (string.IsNullOrWhiteSpace(rawLine)) continue;
+                    string trimmed = rawLine.Trim();
+                    if (trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                        trimmed = trimmed.Substring(5).Trim();
+                    if (string.IsNullOrWhiteSpace(trimmed) || string.Equals(trimmed, "[DONE]", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    using JsonDocument chunkDoc = JsonDocument.Parse(trimmed);
+                    JsonElement root = chunkDoc.RootElement;
+
+                    if (root.TryGetProperty("candidates", out JsonElement cands) &&
+                        cands.ValueKind == JsonValueKind.Array && cands.GetArrayLength() > 0)
+                    {
+                        if (cands[0].TryGetProperty("content", out JsonElement content) &&
+                            content.TryGetProperty("parts", out JsonElement partsEl) &&
+                            partsEl.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (JsonElement part in partsEl.EnumerateArray())
+                            {
+                                allParts.Add(part.Clone());
+                                bool isThought = part.TryGetProperty("thought", out JsonElement thEl) && thEl.ValueKind == JsonValueKind.True;
+                                if (!isThought && part.TryGetProperty("text", out JsonElement txtEl) && txtEl.ValueKind == JsonValueKind.String)
+                                {
+                                    string? delta = txtEl.GetString();
+                                    if (!string.IsNullOrEmpty(delta))
+                                    {
+                                        sbText.Append(delta);
+                                        if (onTextDelta != null)
+                                        {
+                                            try { onTextDelta(delta!); } catch { }
+                                        }
+                                    }
+                                }
+
+                                if (part.TryGetProperty("functionCall", out JsonElement fcEl) && fcEl.ValueKind == JsonValueKind.Object)
+                                {
+                                    string fnName = fcEl.TryGetProperty("name", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String
+                                        ? (nEl.GetString() ?? string.Empty)
+                                        : string.Empty;
+                                    string argsJson = fcEl.TryGetProperty("args", out JsonElement aEl)
+                                        ? aEl.GetRawText()
+                                        : "{}";
+                                    string callId = fcEl.TryGetProperty("id", out JsonElement idEl) && idEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(idEl.GetString())
+                                        ? idEl.GetString()!
+                                        : $"gem_call_{++callSeq}";
+                                    string? thoughtSig = null;
+                                    if (part.TryGetProperty("thoughtSignature", out JsonElement ts1) && ts1.ValueKind == JsonValueKind.String)
+                                        thoughtSig = ts1.GetString();
+                                    else if (part.TryGetProperty("thought_signature", out JsonElement ts2) && ts2.ValueKind == JsonValueKind.String)
+                                        thoughtSig = ts2.GetString();
+
+                                    if (!string.IsNullOrWhiteSpace(fnName))
+                                    {
+                                        result.ToolCalls.Add(new LlmToolCall
+                                        {
+                                            Id = callId,
+                                            Name = fnName,
+                                            ArgumentsJson = argsJson,
+                                            ThoughtSignature = thoughtSig
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (root.TryGetProperty("usageMetadata", out JsonElement usageEl) && usageEl.ValueKind == JsonValueKind.Object)
+                    {
+                        int pt = ReadNonNegativeInt(usageEl, "promptTokenCount");
+                        int rt = ReadNonNegativeInt(usageEl, "candidatesTokenCount");
+                        if (pt > 0) result.Usage.PromptTokens = pt;
+                        if (rt > 0) result.Usage.ResponseTokens = rt;
+                        if (rt == 0)
+                        {
+                            int tot = ReadNonNegativeInt(usageEl, "totalTokenCount");
+                            if (tot > result.Usage.PromptTokens && result.Usage.ResponseTokens == 0)
+                                result.Usage.ResponseTokens = tot - result.Usage.PromptTokens;
+                        }
+                    }
+                }
+
+                result.Text = sbText.ToString().Trim();
+                if (allParts.Count > 0)
+                    result.RawProviderPartsJson = JsonSerializer.Serialize(allParts);
+            }
+            finally
+            {
+                foreach (JsonDocument d in tempDocs) d.Dispose();
+            }
+
+            if (string.IsNullOrEmpty(result.RawProviderPartsJson) && result.ToolCalls.Count == 0 && string.IsNullOrEmpty(result.Text))
+                throw new LlmApiException("Gemini SSE stream contained no content or tool calls.");
+
+            return result;
         }
 
         private static bool SupportsGeminiThinkingBudget(string normalizedModelId)

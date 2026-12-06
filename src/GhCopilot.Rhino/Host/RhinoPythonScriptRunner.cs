@@ -131,12 +131,14 @@ namespace GhCopilot.Rhino.Host
                 py.SetupScriptContext(doc);
                 py.SetVariable("doc", doc);
 
-                // Ensure scriptcontext.doc is pointed at the active RhinoDoc and Rhino/System are ready.
+                // Ensure scriptcontext.doc is pointed at the active RhinoDoc and Rhino/System/mh helpers are ready.
                 string preamble =
+                    "import System\n" +
                     "import Rhino\n" +
                     "import Rhino.Geometry as rg\n" +
                     "import scriptcontext as sc\n" +
-                    "sc.doc = doc\n";
+                    "sc.doc = doc\n" +
+                    MantisPythonHelpers.BuildPreamble() + "\n";
 
                 bool executed = py.ExecuteScript(preamble + "\n" + code);
                 if (undoSerial > 0)

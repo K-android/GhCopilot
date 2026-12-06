@@ -883,6 +883,9 @@ namespace GhCopilot.Rhino.Host
                 ReportStage($"💭 Step {turn}: Reasoning with {settings.ModelId}...");
 
                 LlmToolTurnResult turnResult;
+                var streamBuf = new System.Text.StringBuilder();
+                var streamLock = new object();
+                DateTime lastStreamFlushUtc = DateTime.MinValue;
                 try
                 {
                     LlmMessageCompactor.CompactInPlace(messages);
@@ -895,7 +898,24 @@ namespace GhCopilot.Rhino.Host
                         TimeSpan.FromSeconds(settings.RequestTimeoutSeconds),
                         cancellationToken,
                         settings.Provider,
-                        endpoint).ConfigureAwait(false);
+                        endpoint,
+                        onTextDelta: delta =>
+                        {
+                            string snapshot = string.Empty;
+                            bool shouldFlush = false;
+                            lock (streamLock)
+                            {
+                                streamBuf.Append(delta);
+                                if ((DateTime.UtcNow - lastStreamFlushUtc).TotalMilliseconds >= 250)
+                                {
+                                    lastStreamFlushUtc = DateTime.UtcNow;
+                                    snapshot = streamBuf.ToString().Trim();
+                                    shouldFlush = !string.IsNullOrWhiteSpace(snapshot);
+                                }
+                            }
+                            if (shouldFlush)
+                                ReportStage("🧠 Thought: " + snapshot);
+                        }).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -2288,7 +2308,7 @@ namespace GhCopilot.Rhino.Host
                 "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). Call 'lookup_rhino_api' before writing non-trivial RhinoCommon methods so signatures match the loaded Rhino version. In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), never call doc.Undo(), doc.Redo(), or modify UndoRecordingEnabled inside Python scripts (Mantis wraps edits in native Rhino commands automatically), and print concise counts/diagnostics.\n" +
                 "     * FAR-FROM-ORIGIN & CURVED NURBS IN-MEMORY SANDBOX: Whenever 'inspect_rhino_selection' reports farFromOrigin=true OR when creating hollow sections / offsetting / running Booleans on curved multi-face NURBS Breps, NEVER run Brep.CreateOffsetBrep or 3D Booleans directly in world GIS coordinates (they hang or lose precision). Instead, run an in-memory local-origin sandbox inside 'run_rhino_python': clone only target Breps (brep.DuplicateBrep()), translate clones to (0,0,0) via localOriginOffset, build clean hollow sections via Sweep1/Loft (outer + flipped inner profile) or curve offsets at origin, validate IsValid && IsSolid, and only then translate the finished Breps back and doc.Objects.Replace(...).\n" +
                 "     * WORK IN CHECKPOINTED PARTS ON HEAVY TASKS: When a task modifies multiple complex parts (e.g., 3+ curved frames or separate structural groups), work in clean incremental parts (inspect & plan -> test/apply part 1 -> apply remaining parts). Every completed turn/step is checkpointed to disk so nothing is lost if paused or resumed.\n" +
-                "     * TERSE CODE & PATCH RETRIES: Write compact Python without comment essays or docstrings. When fixing a prior run_rhino_python error, pass its returned scriptPath + minimal patches ([{oldText, newText}]) instead of re-emitting the whole script. Keep live thoughts to 1 short sentence and finish_with_response crisp (2-4 tight bullets).\n" +
+                "     * PRE-INJECTED GEOMETRY HELPERS ('mh') & TERSE CODE: Use pre-injected 'mh' in run_rhino_python instead of writing long boilerplate: mh.get_breps(ids), mh.to_origin(breps), mh.from_origin(geoms, vec), mh.make_hollow_rhs(rail, width, height, thickness), mh.make_hollow_chs(rail, outer_diam, thickness), mh.safe_replace(obj_or_id, new_brep). Write compact 15-line scripts without comment essays or docstrings. When fixing a prior run_rhino_python error, pass its returned scriptPath + minimal patches ([{oldText, newText}]) instead of re-emitting the whole script. Keep live thoughts to 1 short sentence and finish_with_response crisp (2-4 tight bullets).\n" +
                 "   - Use 'save_live_script' whenever the user asks for a 'Live Script', reusable parametric .3dm assembly/frame with sliders, or edits parameters of an existing Live Script. Inside Live Script code, read values directly from pre-injected PARAMS dict / named parameter variables (never hardcode slider defaults) so sliders regenerate cleanly inside the .3dm.\n" +
                 "   - Use 'bake_grasshopper_to_rhino' to bake Grasshopper geometry into Rhino across 3 scopes ('selected', 'connected', 'document') with optional BIM discipline auto-layering or explicit target layer.\n" +
                 "   - Use 'cleanup_rhino_model' to audit (applyFixes=false) or clean (applyFixes=true) messy models (duplicates, micro-slivers, open Breps, Default-layer routing, empty layers).\n" +

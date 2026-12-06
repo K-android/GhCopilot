@@ -1099,6 +1099,44 @@ namespace GhCopilot.Tests
             Assert.Equal(2000, msgs[6].ToolResults[0].ResultJson.Length);
         }
 
+        [Fact]
+        public void LlmClient_ParseGeminiSseLines_StreamsTextAndCapturesFunctionCallAndUsage()
+        {
+            var deltas = new List<string>();
+            var lines = new[]
+            {
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"internal reasoning\"}]}}]}",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Inspecting \"}]}}]}",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"canopy frames.\"}]}}]}",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"inspect_rhino_selection\",\"args\":{\"includeNearby\":true}},\"thoughtSignature\":\"sig123\"}]}}],\"usageMetadata\":{\"promptTokenCount\":120,\"candidatesTokenCount\":45}}",
+                "data: [DONE]"
+            };
+
+            GhCopilot.Core.Llm.LlmToolTurnResult res = GhCopilot.Core.Llm.LlmClient.ParseGeminiSseLines(lines, d => deltas.Add(d));
+
+            Assert.Equal(2, deltas.Count);
+            Assert.Equal("Inspecting canopy frames.", res.Text);
+            Assert.Single(res.ToolCalls);
+            Assert.Equal("inspect_rhino_selection", res.ToolCalls[0].Name);
+            Assert.Equal("sig123", res.ToolCalls[0].ThoughtSignature);
+            Assert.Contains("sig123", res.RawProviderPartsJson);
+            Assert.Equal(120, res.Usage.PromptTokens);
+            Assert.Equal(45, res.Usage.ResponseTokens);
+        }
+
+        [Fact]
+        public void MantisPythonHelpers_BuildPreamble_ContainsCoreGeometryHelpers()
+        {
+            string preamble = GhCopilot.Core.Rhino.MantisPythonHelpers.BuildPreamble();
+            Assert.Contains("mh = _MantisHelpers()", preamble);
+            Assert.Contains("def get_breps(", preamble);
+            Assert.Contains("def to_origin(", preamble);
+            Assert.Contains("def from_origin(", preamble);
+            Assert.Contains("def make_hollow_rhs(", preamble);
+            Assert.Contains("def make_hollow_chs(", preamble);
+            Assert.Contains("def safe_replace(", preamble);
+        }
+
         private sealed class StubHttpHandler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;

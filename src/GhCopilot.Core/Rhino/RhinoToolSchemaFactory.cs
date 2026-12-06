@@ -200,7 +200,7 @@ namespace GhCopilot.Core.Rhino
                 new LlmToolDeclaration
                 {
                     Name = ToolRunRhinoPython,
-                    Description = "Execute a validated RhinoCommon Python script directly in the active Rhino document, wrapped in a single undo record with automatic rollback on runtime error or invalid geometry. Variables 'doc', 'Rhino', 'rg', and 'sc' are pre-imported. Supply 'code' for a new script, OR pass 'scriptPath' (returned by a prior run) + 'patches' [{oldText, newText}] to fix/update an existing script in place without re-emitting the entire script. Write compact code without comment essays; print concise diagnostics with print(...).",
+                    Description = "Execute a validated RhinoCommon Python script directly in the active Rhino document, wrapped in a single undo record with automatic rollback on runtime error or invalid geometry. Pre-imported globals: 'doc', 'Rhino', 'rg', 'sc', AND built-in geometry helper library 'mh' (mh.get_breps(ids), mh.to_origin(breps), mh.from_origin(geoms, vec), mh.make_hollow_rhs(rail, w, h, t), mh.make_hollow_chs(rail, d, t), mh.safe_replace(obj_or_id, brep)). Supply 'code' for a new script, OR pass 'scriptPath' (returned by a prior run) + 'patches' [{oldText, newText}] to fix/update an existing script in place without re-emitting the entire script. Write compact code without comment essays; print concise diagnostics with print(...).",
                     ParametersSchemaJson = JsonSerializer.Serialize(new
                     {
                         type = "object",
