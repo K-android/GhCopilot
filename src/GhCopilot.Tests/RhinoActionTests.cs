@@ -949,6 +949,31 @@ namespace GhCopilot.Tests
             }
         }
 
+        [Fact]
+        public void LocalWorkspaceSafetyStore_SkipsLargeFileBackupAboveLimit()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "ghcopilot_backup_test_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string srcPath = Path.Combine(tempDir, "model.3dm");
+            File.WriteAllText(srcPath, "01234567890123456789"); // 20 bytes
+            try
+            {
+                string? skipped = GhCopilot.Core.Host.LocalWorkspaceSafetyStore.CreateFileCopyBackup(
+                    srcPath, "rhino_test", "model", maxRetained: 2, maxFileBytes: 10);
+                Assert.Null(skipped);
+
+                string? copied = GhCopilot.Core.Host.LocalWorkspaceSafetyStore.CreateFileCopyBackup(
+                    srcPath, "rhino_test", "model", maxRetained: 2, maxFileBytes: 1024);
+                Assert.False(string.IsNullOrWhiteSpace(copied));
+                Assert.True(File.Exists(copied));
+                try { if (!string.IsNullOrWhiteSpace(copied)) File.Delete(copied); } catch { }
+            }
+            finally
+            {
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+
         private sealed class StubHttpHandler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;

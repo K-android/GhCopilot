@@ -46,6 +46,7 @@ namespace GhCopilot.Rhino.Host
             var layerCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
             BoundingBox selectionUnion = BoundingBox.Unset;
+            BoundingBox sceneUnion = BoundingBox.Unset;
             int totalVisible = 0;
             int totalSelected = 0;
             int scanned = 0;
@@ -68,6 +69,10 @@ namespace GhCopilot.Rhino.Host
                 layerCounts[layerPath] = layerCounts.TryGetValue(layerPath, out int lc) ? lc + 1 : 1;
 
                 BoundingBox box = obj.Geometry.GetBoundingBox(false);
+                if (box.IsValid)
+                {
+                    sceneUnion = sceneUnion.IsValid ? BoundingBox.Union(sceneUnion, box) : box;
+                }
                 bool isSelected = obj.IsSelected(false) != 0;
 
                 if (isSelected)
@@ -155,6 +160,16 @@ namespace GhCopilot.Rhino.Host
                 .Select(kv => new { layer = kv.Key, count = kv.Value })
                 .ToList();
 
+            BoundingBox refBox = selectionUnion.IsValid ? selectionUnion : sceneUnion;
+            Point3d refCenter = refBox.IsValid ? refBox.Center : Point3d.Origin;
+            double originDistance = refBox.IsValid ? refCenter.DistanceTo(Point3d.Origin) : 0.0;
+            double farThreshold = (doc.ModelUnitSystem == UnitSystem.Millimeters ||
+                                   doc.ModelUnitSystem == UnitSystem.Centimeters ||
+                                   doc.ModelUnitSystem == UnitSystem.Inches)
+                ? 100000.0
+                : 10000.0;
+            bool farFromOrigin = originDistance > farThreshold;
+
             return JsonSerializer.Serialize(new
             {
                 ok = true,
@@ -163,6 +178,19 @@ namespace GhCopilot.Rhino.Host
                 modelAbsoluteTolerance = doc.ModelAbsoluteTolerance,
                 totalVisibleObjects = totalVisible,
                 selectedCount = totalSelected,
+                farFromOrigin = farFromOrigin,
+                originDistance = Math.Round(originDistance, 2),
+                localOriginOffset = farFromOrigin
+                    ? new
+                    {
+                        x = Math.Round(-refCenter.X, 4),
+                        y = Math.Round(-refCenter.Y, 4),
+                        z = Math.Round(-refCenter.Z, 4)
+                    }
+                    : null,
+                coordinateWarning = farFromOrigin
+                    ? $"Model sits {Math.Round(originDistance, 0)} {doc.ModelUnitSystem} from (0,0,0) (survey/GIS coordinates). Floating-point precision degrades on curved NURBS offsets/Booleans here. In run_rhino_python, clone target Breps in memory (DuplicateBrep), translate by localOriginOffset to (0,0,0), run Sweep1/Loft/curve offsets at origin, validate IsValid & IsSolid, then translate back by -localOriginOffset before replacing."
+                    : null,
                 selectedBounds = selectionUnion.IsValid ? FormatBoxObject(selectionUnion) : null,
                 selectedObjects = selectedList,
                 nearbyMatchedCount = totalMatchingNearby,

@@ -152,7 +152,8 @@ namespace GhCopilot.Core.Host
             string? sourceFilePath,
             string hostSubfolder,
             string? fallbackTitle,
-            int maxRetained = 15)
+            int maxRetained = 15,
+            long maxFileBytes = 150L * 1024L * 1024L)
         {
             if (string.IsNullOrWhiteSpace(sourceFilePath))
                 return null;
@@ -161,6 +162,10 @@ namespace GhCopilot.Core.Host
             {
                 string fullSrc = Path.GetFullPath(sourceFilePath!.Trim());
                 if (!File.Exists(fullSrc))
+                    return null;
+
+                // Skip copying huge multi-hundred-MB models (native Undo / TransactionGroup still guards every edit).
+                if (maxFileBytes > 0 && new FileInfo(fullSrc).Length > maxFileBytes)
                     return null;
 
                 string ext = Path.GetExtension(fullSrc);

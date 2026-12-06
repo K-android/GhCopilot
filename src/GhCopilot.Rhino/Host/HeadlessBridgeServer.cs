@@ -28,6 +28,7 @@ namespace GhCopilot.Rhino.Host
         private static readonly object _activeRunLock = new object();
         private static CancellationTokenSource? _activePromptCts;
         private static string _activeRequestId = string.Empty;
+        private static bool _cancelledByUser;
         private static CopilotWorkMode? _lastResolvedWorkMode;
 
         private readonly int _pid;
@@ -238,6 +239,7 @@ namespace GhCopilot.Rhino.Host
                 lock (_activeRunLock)
                 {
                     activeReqId = _activeRequestId;
+                    _cancelledByUser = true;
                     if (_activePromptCts != null)
                     {
                         try { _activePromptCts.Cancel(); cancelledAny = true; } catch { }
@@ -925,7 +927,7 @@ namespace GhCopilot.Rhino.Host
                 return opsResp;
             }
 
-            int timeoutSec = request.TimeoutSeconds > 0 ? Math.Max(15, Math.Min(600, request.TimeoutSeconds)) : 180;
+            int timeoutSec = request.TimeoutSeconds > 0 ? Math.Max(15, Math.Min(900, request.TimeoutSeconds)) : 180;
             CancellationTokenSource? prevCts = null;
             using var runCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             runCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
@@ -935,6 +937,7 @@ namespace GhCopilot.Rhino.Host
                 prevCts = _activePromptCts;
                 _activePromptCts = runCts;
                 _activeRequestId = reqId;
+                _cancelledByUser = false;
             }
             if (prevCts != null)
             {
@@ -1221,15 +1224,33 @@ namespace GhCopilot.Rhino.Host
             }
             catch (OperationCanceledException)
             {
-                finishNote = "Stopped / cancelled.";
-                var cancelled = new HeadlessPromptResponse
+                bool userCancelled;
+                lock (_activeRunLock)
+                {
+                    userCancelled = _cancelledByUser || cancellationToken.IsCancellationRequested;
+                }
+                if (userCancelled)
+                {
+                    finishNote = "Stopped by user.";
+                    var cancelled = new HeadlessPromptResponse
+                    {
+                        Status = "cancelled",
+                        Summary = "Stopped by user.",
+                        Host = host
+                    };
+                    cancelled.Errors.Add(cancelled.Summary);
+                    return cancelled;
+                }
+
+                finishNote = $"Timed out after {timeoutSec}s.";
+                var timedOut = new HeadlessPromptResponse
                 {
                     Status = "error",
-                    Summary = "Headless request timed out or was cancelled.",
+                    Summary = $"Mantis timed out after {timeoutSec}s before finishing. Try raising AI Request Timeout in Settings (up to 900s) or splitting heavy geometry steps.",
                     Host = host
                 };
-                cancelled.Errors.Add(cancelled.Summary);
-                return cancelled;
+                timedOut.Errors.Add(timedOut.Summary);
+                return timedOut;
             }
             catch (Exception ex)
             {
