@@ -1083,9 +1083,11 @@ namespace GhCopilot.Rhino.Host
 
                     steps.Add(!string.IsNullOrWhiteSpace(resp.HandoffJson)
                         ? "2. Mantis completed hop & prepared handoff to Archie"
-                        : (resp.IsSuccess
-                            ? $"2. Executed Rhino actions ({resp.NodeCount} object(s))"
-                            : $"2. Initial pass reported issues: {resp.StatusLine}"));
+                        : (resp.IsPlanProposal
+                            ? "2. Generated build plan (awaiting user approval)"
+                            : (resp.IsSuccess
+                                ? $"2. Executed Rhino actions ({resp.NodeCount} object(s))"
+                                : $"2. Initial pass reported issues: {resp.StatusLine}")));
 
                     // Phase 1 Verify & Self-Repair Loop: if execution failed or returned validator errors in auto mode, attempt 1 targeted repair
                     if (!request.LearnMode && !isBridgeRead && string.IsNullOrWhiteSpace(resp.HandoffJson) && string.IsNullOrWhiteSpace(resp.UserChoiceJson) && !resp.IsSuccess && request.SkipPlanFirst && rhinoBridge is IHeadlessChatBridge repairRhino && !runCts.IsCancellationRequested)
@@ -1111,7 +1113,7 @@ namespace GhCopilot.Rhino.Host
                             steps.Add("4. Auto-repair attempt did not fully resolve errors");
                         }
                     }
-                    else if (resp.IsSuccess)
+                    else if (resp.IsSuccess && !resp.IsPlanProposal)
                     {
                         string verifyMsg = RunQuickRhinoGeometryVerification();
                         if (!string.IsNullOrWhiteSpace(verifyMsg))
@@ -1168,9 +1170,11 @@ namespace GhCopilot.Rhino.Host
                     HeadlessPromptResponse gh2Mapped = MapResponse(gh2Resp, host);
                     gh2Mapped.OriginalPrompt = userIntentText;
                     gh2Mapped.Steps.Add("1. Resolved Grasshopper 2 execution mode");
-                    gh2Mapped.Steps.Add(gh2Resp.IsSuccess
-                        ? $"2. Built/updated Grasshopper 2 definition ({gh2Resp.NodeCount} node(s))"
-                        : $"2. Grasshopper 2 execution returned errors: {gh2Resp.StatusLine}");
+                    gh2Mapped.Steps.Add(gh2Resp.IsPlanProposal
+                        ? "2. Generated Grasshopper 2 build plan (awaiting user approval)"
+                        : (gh2Resp.IsSuccess
+                            ? $"2. Built/updated Grasshopper 2 definition ({gh2Resp.NodeCount} node(s))"
+                            : $"2. Grasshopper 2 execution returned errors: {gh2Resp.StatusLine}"));
                     finishedCleanly = gh2Resp.IsSuccess;
                     finishNote = gh2Resp.StatusLine ?? "Grasshopper 2 finished.";
                     return gh2Mapped;
@@ -1228,9 +1232,11 @@ namespace GhCopilot.Rhino.Host
                 ghMapped.Steps.Add(fellBackToGh2
                     ? "1. Resolved Grasshopper 2 execution mode (fallback from GH1)"
                     : "1. Resolved Grasshopper execution mode");
-                ghMapped.Steps.Add(ghResp.IsSuccess
-                    ? $"2. Built/updated {(fellBackToGh2 ? "Grasshopper 2" : "Grasshopper")} definition ({ghResp.NodeCount} node(s))"
-                    : $"2. {(fellBackToGh2 ? "Grasshopper 2" : "Grasshopper")} execution returned errors: {ghResp.StatusLine}");
+                ghMapped.Steps.Add(ghResp.IsPlanProposal
+                    ? $"2. Generated {(fellBackToGh2 ? "Grasshopper 2" : "Grasshopper")} build plan (awaiting user approval)"
+                    : (ghResp.IsSuccess
+                        ? $"2. Built/updated {(fellBackToGh2 ? "Grasshopper 2" : "Grasshopper")} definition ({ghResp.NodeCount} node(s))"
+                        : $"2. {(fellBackToGh2 ? "Grasshopper 2" : "Grasshopper")} execution returned errors: {ghResp.StatusLine}"));
                 finishedCleanly = ghResp.IsSuccess;
                 finishNote = ghResp.StatusLine ?? "Grasshopper finished.";
                 return ghMapped;
@@ -1545,7 +1551,8 @@ namespace GhCopilot.Rhino.Host
                 LiveScriptJson = resp.LiveScriptJson,
                 CreatedObjectIds = resp.CreatedObjectIds ?? new System.Collections.Generic.List<string>(),
                 SuggestedNextSteps = resp.SuggestedNextSteps ?? new System.Collections.Generic.List<string>(),
-                HandoffJson = resp.HandoffJson
+                HandoffJson = resp.HandoffJson,
+                IsPlanProposal = resp.IsPlanProposal
             };
 
             if (!resp.IsSuccess && !string.IsNullOrWhiteSpace(resp.StatusLine))

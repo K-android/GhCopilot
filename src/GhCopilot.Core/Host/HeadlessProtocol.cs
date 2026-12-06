@@ -130,6 +130,9 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("handoffJson")]
         public string? HandoffJson { get; set; }
+
+        [JsonPropertyName("isPlanProposal")]
+        public bool IsPlanProposal { get; set; }
     }
 
     public sealed class HeadlessEndpointInfo
