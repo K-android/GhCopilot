@@ -115,6 +115,22 @@ namespace GhCopilot.Core.Rhino
         public const string ToolBuildFromImageSpec = "build_from_image_spec";
         public const string ToolFinishWithResponse = "finish_with_response";
         public const string ToolAskUserOptions = "ask_user_options";
+        public const string ToolHandoffToArchie = "handoff_to_archie";
+
+        private static readonly HashSet<string> BridgeReadOnlyToolNames = new HashSet<string>(
+            new[]
+            {
+                ToolInspectRhinoScene,
+                ToolInspectRhinoSelection,
+                ToolInspectBimSyncState,
+                ToolRunRhinoPython,
+                ToolLookupRhinoApi,
+                ToolReadKnowledgeSkill,
+                ToolCaptureRhinoViewport,
+                ToolAskUserOptions,
+                ToolFinishWithResponse
+            },
+            StringComparer.OrdinalIgnoreCase);
 
         private static readonly HashSet<string> ReadOnlyLearnToolNames = new HashSet<string>(
             new[]
@@ -142,6 +158,68 @@ namespace GhCopilot.Core.Rhino
             return BuildToolDeclarations()
                 .Where(d => !string.IsNullOrWhiteSpace(d.Name) && ReadOnlyLearnToolNames.Contains(d.Name))
                 .ToList();
+        }
+
+        public static List<LlmToolDeclaration> BuildBridgeToolDeclarations(bool readOnlyBridge)
+        {
+            var list = readOnlyBridge
+                ? BuildToolDeclarations()
+                    .Where(d => !string.IsNullOrWhiteSpace(d.Name) && BridgeReadOnlyToolNames.Contains(d.Name))
+                    .ToList()
+                : BuildToolDeclarations();
+
+            list.Add(new LlmToolDeclaration
+            {
+                Name = ToolHandoffToArchie,
+                Description = "Hand off inspected Rhino geometry, ACIS .sat/.3dm exports, UserText/layer verification answers, or staged Revit->Rhino import readiness to Archie (Revit) in Bridge Mode without mutating RhinoDoc.",
+                ParametersSchemaJson = JsonSerializer.Serialize(new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        summary = new
+                        {
+                            type = "string",
+                            description = "Concise factual summary of what Mantis inspected, verified, or exported into BRIDGE_EXCHANGE_DIR."
+                        },
+                        questionOrInstruction = new
+                        {
+                            type = "string",
+                            description = "Specific question or next step for Archie (or summary of staged Rhino import if readyForRhinoApproval=true)."
+                        },
+                        manifestPath = new
+                        {
+                            type = "string",
+                            description = "Full path to the JSON manifest inside BRIDGE_EXCHANGE_DIR."
+                        },
+                        artifacts = new
+                        {
+                            type = "array",
+                            items = new { type = "string" },
+                            description = "List of exported file paths (.sat, .3dm, .obj, .json) in BRIDGE_EXCHANGE_DIR."
+                        },
+                        readyForRhinoApproval = new
+                        {
+                            type = "boolean",
+                            description = "Set true ONLY in Revit->Rhino flows when Mantis has inspected Revit's export and is ready for the user's Approve & Import to Rhino confirmation before writing to .3dm."
+                        },
+                        proposedLayers = new
+                        {
+                            type = "array",
+                            items = new { type = "string" },
+                            description = "Target Rhino layers (e.g. Revit_Sync::Structural Framing) to create/populate upon approval."
+                        },
+                        estimatedObjectCount = new
+                        {
+                            type = "integer",
+                            description = "Estimated count of Rhino objects to be imported upon approval."
+                        }
+                    },
+                    required = new[] { "summary", "questionOrInstruction" }
+                })
+            });
+
+            return list;
         }
 
         public static List<LlmToolDeclaration> BuildToolDeclarations()

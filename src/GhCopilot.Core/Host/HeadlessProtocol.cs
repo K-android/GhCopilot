@@ -127,6 +127,9 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("checkpointSummary")]
         public string CheckpointSummary { get; set; } = string.Empty;
+
+        [JsonPropertyName("handoffJson")]
+        public string? HandoffJson { get; set; }
     }
 
     public sealed class HeadlessEndpointInfo

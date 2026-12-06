@@ -958,6 +958,9 @@ namespace GhCopilot.Rhino.Host
                 progressWriter.ReportStage("🔗 Connected to Rhino engine; analyzing request...");
                 string userIntentText = RhinoPromptBuilder.ExtractUserIntentText(
                     !string.IsNullOrWhiteSpace(request.RawPrompt) ? request.RawPrompt : request.Prompt);
+                bool isBridgeRead = requestedModeNorm == "bridge_read";
+                bool isBridgeWrite = requestedModeNorm == "bridge_write";
+                bool isBridgeAny = isBridgeRead || isBridgeWrite;
                 bool isAutoMode = string.IsNullOrWhiteSpace(requestedModeNorm) || requestedModeNorm == "auto";
                 bool isGhOpenNow = CopilotHostRegistry.GrasshopperBridge?.IsCanvasCreated == true
                     || CopilotHostRegistry.Grasshopper2Bridge?.IsCanvasCreated == true;
@@ -970,7 +973,7 @@ namespace GhCopilot.Rhino.Host
                 hasActiveSessionTarget = stickyMode.HasValue ||
                     (CopilotHostRegistry.RhinoBridge is RhinoHostBridge rbSession && rbSession.Session.Messages.Count > 0);
 
-                if (isAutoMode && !request.LearnMode && RhinoPromptBuilder.ShouldAskExecutionTarget(userIntentText, isGhOpenNow, hasActiveSessionTarget))
+                if (isAutoMode && !request.LearnMode && !isBridgeAny && RhinoPromptBuilder.ShouldAskExecutionTarget(userIntentText, isGhOpenNow, hasActiveSessionTarget))
                 {
                     string diagMsg = isGhOpenNow
                         ? "Grasshopper canvas is currently open, and your request can be built either directly in Rhino 3D or as a parametric Grasshopper script."
@@ -1014,10 +1017,10 @@ namespace GhCopilot.Rhino.Host
                     };
                 }
 
-                CopilotWorkMode mode = request.LearnMode
+                CopilotWorkMode mode = (request.LearnMode || isBridgeAny)
                     ? CopilotWorkMode.RhinoDirect
                     : ResolveRequestedMode(request.Mode, userIntentText, stickyMode);
-                if (!request.LearnMode)
+                if (!request.LearnMode && !isBridgeAny)
                 {
                     lock (_activeRunLock)
                     {
@@ -1047,20 +1050,26 @@ namespace GhCopilot.Rhino.Host
 
                     var steps = new System.Collections.Generic.List<string>
                     {
-                        request.LearnMode
-                            ? "1. Resolved Read-Only /learn Tutoring Mode (zero mutations)"
-                            : "1. Resolved Rhino Direct execution mode"
+                        isBridgeRead
+                            ? "1. Resolved Bridge Mode (Read-Only inspection & staging)"
+                            : (isBridgeWrite
+                                ? "1. Resolved Bridge Mode (Approved Revit -> Rhino import)"
+                                : (request.LearnMode
+                                    ? "1. Resolved Read-Only /learn Tutoring Mode (zero mutations)"
+                                    : "1. Resolved Rhino Direct execution mode"))
                     };
 
+                    string? bridgeModeArg = isBridgeRead ? "bridge_read" : (isBridgeWrite ? "bridge_write" : null);
                     CopilotGenerationResponse resp = rhinoBridge is RhinoHostBridge directRhinoBridge
                         ? await directRhinoBridge.SendHeadlessChatWithOptionsAsync(
                             effectiveExecutionPrompt,
-                            request.SkipPlanFirst,
-                            request.CaptureViewport,
+                            isBridgeAny ? true : request.SkipPlanFirst,
+                            isBridgeRead ? false : request.CaptureViewport,
                             request.ImageBase64,
                             request.ImageMimeType,
                             request.LearnMode,
-                            runCts.Token).ConfigureAwait(false)
+                            runCts.Token,
+                            bridgeModeArg).ConfigureAwait(false)
                         : rhinoBridge is IHeadlessChatBridge headlessRhino
                             ? await headlessRhino.SendHeadlessChatAsync(
                                 effectiveExecutionPrompt,
@@ -1072,12 +1081,14 @@ namespace GhCopilot.Rhino.Host
                                 explainOnly: false,
                                 runCts.Token).ConfigureAwait(false);
 
-                    steps.Add(resp.IsSuccess
-                        ? $"2. Executed Rhino actions ({resp.NodeCount} object(s))"
-                        : $"2. Initial pass reported issues: {resp.StatusLine}");
+                    steps.Add(!string.IsNullOrWhiteSpace(resp.HandoffJson)
+                        ? "2. Mantis completed hop & prepared handoff to Archie"
+                        : (resp.IsSuccess
+                            ? $"2. Executed Rhino actions ({resp.NodeCount} object(s))"
+                            : $"2. Initial pass reported issues: {resp.StatusLine}"));
 
                     // Phase 1 Verify & Self-Repair Loop: if execution failed or returned validator errors in auto mode, attempt 1 targeted repair
-                    if (!request.LearnMode && !resp.IsSuccess && request.SkipPlanFirst && rhinoBridge is IHeadlessChatBridge repairRhino && !runCts.IsCancellationRequested)
+                    if (!request.LearnMode && !isBridgeRead && string.IsNullOrWhiteSpace(resp.HandoffJson) && string.IsNullOrWhiteSpace(resp.UserChoiceJson) && !resp.IsSuccess && request.SkipPlanFirst && rhinoBridge is IHeadlessChatBridge repairRhino && !runCts.IsCancellationRequested)
                     {
                         string diag = string.Join("; ", resp.ValidatorWarnings.Count > 0 ? resp.ValidatorWarnings : new[] { resp.StatusLine ?? "Execution error" });
                         string repairPrompt = $"{effectiveExecutionPrompt}\n\n[AUTO-REPAIR DIAGNOSTIC FROM PREVIOUS ATTEMPT]: {diag}. Please correct the RhinoActionPlan using valid geometry/selectors and retry.";
@@ -1112,10 +1123,12 @@ namespace GhCopilot.Rhino.Host
                     HeadlessPromptResponse mapped = MapResponse(resp, host);
                     mapped.OriginalPrompt = userIntentText;
                     mapped.Steps.AddRange(steps);
-                    finishedCleanly = resp.IsSuccess || !string.IsNullOrWhiteSpace(resp.UserChoiceJson);
-                    finishNote = !string.IsNullOrWhiteSpace(resp.UserChoiceJson)
-                        ? "Waiting for user input..."
-                        : (resp.StatusLine ?? "Mantis finished.");
+                    finishedCleanly = resp.IsSuccess || !string.IsNullOrWhiteSpace(resp.UserChoiceJson) || !string.IsNullOrWhiteSpace(resp.HandoffJson);
+                    finishNote = !string.IsNullOrWhiteSpace(resp.HandoffJson)
+                        ? "Handing off to Archie (Revit)..."
+                        : (!string.IsNullOrWhiteSpace(resp.UserChoiceJson)
+                            ? "Waiting for user input..."
+                            : (resp.StatusLine ?? "Mantis finished."));
                     return mapped;
                 }
 
@@ -1531,7 +1544,8 @@ namespace GhCopilot.Rhino.Host
                 DryRunSummary = resp.DryRunSummary ?? string.Empty,
                 LiveScriptJson = resp.LiveScriptJson,
                 CreatedObjectIds = resp.CreatedObjectIds ?? new System.Collections.Generic.List<string>(),
-                SuggestedNextSteps = resp.SuggestedNextSteps ?? new System.Collections.Generic.List<string>()
+                SuggestedNextSteps = resp.SuggestedNextSteps ?? new System.Collections.Generic.List<string>(),
+                HandoffJson = resp.HandoffJson
             };
 
             if (!resp.IsSuccess && !string.IsNullOrWhiteSpace(resp.StatusLine))

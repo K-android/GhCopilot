@@ -35,6 +35,7 @@ namespace GhCopilot.Core.Host
         public string? LiveScriptJson { get; set; }
         public List<string> CreatedObjectIds { get; set; } = new List<string>();
         public List<string> SuggestedNextSteps { get; set; } = new List<string>();
+        public string? HandoffJson { get; set; }
     }
 
     public sealed class GhOrganizeResult

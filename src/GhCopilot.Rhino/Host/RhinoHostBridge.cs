@@ -272,7 +272,8 @@ namespace GhCopilot.Rhino.Host
             string? imageBase64,
             string? imageMimeType,
             bool learnMode,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            string? bridgeMode = null)
         {
             return SendRhinoChatCoreAsync(
                 prompt,
@@ -282,7 +283,8 @@ namespace GhCopilot.Rhino.Host
                 attachedImageBase64: imageBase64,
                 attachedImageMimeType: imageMimeType,
                 learnMode: learnMode,
-                cancellationToken);
+                cancellationToken,
+                bridgeMode);
         }
 
         public Task<CopilotGenerationResponse> SendRhinoChatAsync(
@@ -327,7 +329,8 @@ namespace GhCopilot.Rhino.Host
             string? attachedImageBase64,
             string? attachedImageMimeType,
             bool learnMode,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string? bridgeMode = null)
         {
             string trimmed = (prompt ?? string.Empty).Trim();
             if (!await _gate.WaitAsync(3000, cancellationToken).ConfigureAwait(false))
@@ -566,7 +569,8 @@ namespace GhCopilot.Rhino.Host
                     effectiveImageBase64,
                     effectiveImageMime,
                     learnMode,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    bridgeMode).ConfigureAwait(false);
                 if (toolLoopResponse != null)
                 {
                     return toolLoopResponse;
@@ -763,12 +767,19 @@ namespace GhCopilot.Rhino.Host
             string? attachedImageBase64,
             string? attachedImageMimeType,
             bool learnMode,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string? bridgeMode = null)
         {
-            List<LlmToolDeclaration> nativeTools = learnMode
-                ? RhinoToolSchemaFactory.BuildReadOnlyLearnToolDeclarations()
-                : RhinoToolSchemaFactory.BuildToolDeclarations();
-            List<LlmToolDeclaration> mcpTools = learnMode
+            bool isBridgeRead = string.Equals(bridgeMode, "bridge_read", StringComparison.OrdinalIgnoreCase);
+            bool isBridgeWrite = string.Equals(bridgeMode, "bridge_write", StringComparison.OrdinalIgnoreCase);
+            bool isBridgeMode = isBridgeRead || isBridgeWrite;
+
+            List<LlmToolDeclaration> nativeTools = isBridgeMode
+                ? RhinoToolSchemaFactory.BuildBridgeToolDeclarations(readOnlyBridge: isBridgeRead)
+                : (learnMode
+                    ? RhinoToolSchemaFactory.BuildReadOnlyLearnToolDeclarations()
+                    : RhinoToolSchemaFactory.BuildToolDeclarations());
+            List<LlmToolDeclaration> mcpTools = (learnMode || isBridgeRead)
                 ? new List<LlmToolDeclaration>()
                 : await _mcpManager
                     .DiscoverToolsAsync(McpServerScope.Rhino, cancellationToken)
@@ -791,13 +802,17 @@ namespace GhCopilot.Rhino.Host
             }
             catch { }
 
-            ReportStage(learnMode
-                ? $"📖 Learn Mode (Read-Only): loaded {nativeTools.Count} inspection tool(s)..."
-                : (mcpTools.Count > 0
-                    ? $"🔍 Loaded {nativeTools.Count} Mantis tool(s) + {mcpTools.Count} Rhino MCP tool(s)..."
-                    : $"🔍 Loaded {nativeTools.Count} Mantis tool(s)..."));
+            ReportStage(isBridgeRead
+                ? $"🌉 Bridge Read-Only (Mantis): loaded {nativeTools.Count} inspection/export tool(s)..."
+                : (isBridgeWrite
+                    ? $"🌉 Bridge Import (Mantis): loaded {nativeTools.Count} Rhino tool(s)..."
+                    : (learnMode
+                        ? $"📖 Learn Mode (Read-Only): loaded {nativeTools.Count} inspection tool(s)..."
+                        : (mcpTools.Count > 0
+                            ? $"🔍 Loaded {nativeTools.Count} Mantis tool(s) + {mcpTools.Count} Rhino MCP tool(s)..."
+                            : $"🔍 Loaded {nativeTools.Count} Mantis tool(s)..."))));
 
-            string systemPrompt = BuildNativeToolLoopSystem(mcpTools.Count > 0, learnMode);
+            string systemPrompt = BuildNativeToolLoopSystem(mcpTools.Count > 0, learnMode, bridgeMode);
             string initialPayload = RhinoPromptBuilder.BuildPayload(Session, beforeSnapshot, effectiveUser, lastCreated);
             if (effectiveUser.IndexOf("[PROVEN RHINO/GH KNOWLEDGE SKILLS", StringComparison.OrdinalIgnoreCase) < 0)
             {
@@ -854,6 +869,7 @@ namespace GhCopilot.Rhino.Host
             string? finishedSummary = null;
             var finishedNextSteps = new List<string>();
             string? userChoiceJson = null;
+            string? handoffJson = null;
             bool anyExecutionAttempted = false;
             RhinoExecutionResult? lastExecResult = null;
             string backupFilePath = string.Empty;
@@ -996,6 +1012,18 @@ namespace GhCopilot.Rhino.Host
                             CallId = call.Id,
                             ToolName = toolName,
                             ResultJson = JsonSerializer.Serialize(new { ok = true }),
+                            IsError = false
+                        });
+                    }
+                    else if (string.Equals(toolName, RhinoToolSchemaFactory.ToolHandoffToArchie, StringComparison.OrdinalIgnoreCase))
+                    {
+                        handoffJson = call.ArgumentsJson;
+                        finishedSummary = FormatBridgeHandoffSummary(call.ArgumentsJson, turnResult.Text);
+                        toolResults.Add(new LlmToolResult
+                        {
+                            CallId = call.Id,
+                            ToolName = toolName,
+                            ResultJson = JsonSerializer.Serialize(new { ok = true, handedOffTo = "archie" }),
                             IsError = false
                         });
                     }
@@ -1143,15 +1171,40 @@ namespace GhCopilot.Rhino.Host
                             continue;
                         }
 
-                        ReportStage($"🐍 Running RhinoCommon script: {description}...");
-                        (RhinoPythonRunResult pyRes, string? autoBak) = await InvokeInCommandOnUiAsync(liveDoc =>
+                        ReportStage(isBridgeRead
+                            ? $"🐍 Running Bridge Read script (undo-guarded): {description}..."
+                            : $"🐍 Running RhinoCommon script: {description}...");
+                        (RhinoPythonRunResult pyRes, string? autoBak) = await InvokeOnUiAsync(() =>
                         {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            string? bak = string.IsNullOrWhiteSpace(backupFilePath) && liveDoc != null
-                                ? RhinoActionExecutor.TryCreateAutoBackup3dm(liveDoc)
-                                : null;
-                            RhinoPythonRunResult r = RhinoPythonScriptRunner.Execute(liveDoc, code, description, rollbackOnInvalid);
-                            return (r, bak);
+                            (RhinoPythonRunResult r, string? bak) inner = RhinoCommandScope.ExecuteInRhinoCommand(liveDoc =>
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                string? bak = !isBridgeRead && string.IsNullOrWhiteSpace(backupFilePath) && liveDoc != null
+                                    ? RhinoActionExecutor.TryCreateAutoBackup3dm(liveDoc)
+                                    : null;
+                                RhinoPythonRunResult r = RhinoPythonScriptRunner.Execute(liveDoc, code, description, rollbackOnInvalid);
+                                return (r, bak);
+                            });
+
+                            if (isBridgeRead &&
+                                inner.r.CreatedCount + inner.r.ModifiedCount + inner.r.DeletedCount > 0)
+                            {
+                                RhinoDoc? activeDoc = RhinoDoc.ActiveDoc;
+                                if (activeDoc != null && activeDoc.Undo())
+                                {
+                                    inner.r.CreatedCount = 0;
+                                    inner.r.ModifiedCount = 0;
+                                    inner.r.DeletedCount = 0;
+                                    inner.r.CreatedIds.Clear();
+                                    inner.r.AddedPreviewGeometry.Clear();
+                                    inner.r.RemovedPreviewGeometry.Clear();
+                                    inner.r.Stdout = string.IsNullOrWhiteSpace(inner.r.Stdout)
+                                        ? "[Bridge Read Guard] Automatically rolled back accidental RhinoDoc edits (disk exports preserved)."
+                                        : inner.r.Stdout + "\n[Bridge Read Guard] Automatically rolled back accidental RhinoDoc edits (disk exports preserved).";
+                                }
+                            }
+
+                            return inner;
                         }).ConfigureAwait(false);
                         if (!string.IsNullOrWhiteSpace(autoBak))
                         {
@@ -2270,6 +2323,7 @@ namespace GhCopilot.Rhino.Host
                 ViewportImageBase64Png = afterViewport.ViewportImageBase64Png,
                 ViewportVerificationSummary = afterSummary,
                 UserChoiceJson = userChoiceJson,
+                HandoffJson = handoffJson,
                 HasDiffPreview = diffPreviewActive,
                 DiffPreviewSummary = diffPreviewSummary,
                 BackupFilePath = backupFilePath,
@@ -2281,7 +2335,7 @@ namespace GhCopilot.Rhino.Host
             });
         }
 
-        private static string BuildNativeToolLoopSystem(bool hasExternalMcpTools, bool learnMode = false)
+        private static string BuildNativeToolLoopSystem(bool hasExternalMcpTools, bool learnMode = false, string? bridgeMode = null)
         {
             if (learnMode)
             {
@@ -2299,6 +2353,25 @@ namespace GhCopilot.Rhino.Host
                 ? "\nYou ALSO have external Rhino-scoped MCP tools (prefixed with 'mcp__') for specialized capabilities; call them whenever helpful."
                 : string.Empty;
 
+            bool isBridgeRead = string.Equals(bridgeMode, "bridge_read", StringComparison.OrdinalIgnoreCase);
+            bool isBridgeWrite = string.Equals(bridgeMode, "bridge_write", StringComparison.OrdinalIgnoreCase);
+            string bridgeHint = string.Empty;
+            if (isBridgeRead)
+            {
+                bridgeHint = "\n\nSHARED BRIDGE MODE (ARCHIE <-> MANTIS — READ/EXPORT PHASE):\n" +
+                    "- You are collaborating with Archie (Revit) in a multi-hop semantic bridge session.\n" +
+                    "- STRICT READ-ONLY MODEL GUARD: You MUST NOT permanently modify RhinoDoc geometry in this phase. Any accidental doc mutations in 'run_rhino_python' are automatically rolled back.\n" +
+                    "- Inspect Rhino selection/layers/UserText (`inspect_rhino_selection`, `inspect_rhino_scene`, `inspect_bim_sync_state`) and use `run_rhino_python` ONLY to inspect Breps, detect repeated vs unique profiles, compute placement transforms, and write `.sat` (ACIS) / `.3dm` / `manifest.json` files into the `BRIDGE_EXCHANGE_DIR` provided in the prompt.\n" +
+                    "- Stamp/preserve `BIM_SyncId`, `BIM_Category`, `BIM_Level`, `BIM_Family`, `BIM_Type`, `BIM_ConstraintNotes` in your exported manifest JSON so semantic round-trip tracking stays intact.\n" +
+                    "- Whenever Rhino-to-Revit representation is ambiguous (e.g., native Parametric `.rfa`, Adaptive Component `.rfa`, ACIS `.sat` Loadable `.rfa`, or DirectShape with BIM parameters), or after exporting manifests and inspecting geometry, pass structured findings (`summary`, `manifestPath`, `artifacts`, `questionOrInstruction`) to Archie via `handoff_to_archie` (or call `ask_user_options` ONLY if a Rhino-side user clarification is strictly needed before handoff).";
+            }
+            else if (isBridgeWrite)
+            {
+                bridgeHint = "\n\nSHARED BRIDGE MODE (ARCHIE <-> MANTIS — APPROVED RHINO IMPORT PHASE):\n" +
+                    "- The user explicitly approved importing Archie's Revit exchange package from `BRIDGE_EXCHANGE_DIR` into Rhino.\n" +
+                    "- Import the exported geometry (`.sat`/`.3dm`/`.obj` or parametric curves/metadata in the manifest), organize objects into clean semantic Rhino layers matching Revit Category/Level, stamp `BIM_SyncId`, `BIM_RevitElementId`, `BIM_RevitUniqueId`, `BIM_Category`, `BIM_Level`, `BIM_Family`, `BIM_Type` on object `UserText`, verify visually/topologically, and call `finish_with_response`.";
+            }
+
             return baseDoc + "\n\nNATIVE TOOL CALLING WORKFLOW (GROUND -> PLAN -> EXECUTE -> VISUAL VERIFY):\n" +
                 "1. GROUND FIRST (NEVER GUESS): Whenever the user mentions existing geometry ('this roof', 'these walls', 'selected', 'protruding', 'trim', 'cut', 'fix', 'align', or attaches a screenshot), call 'inspect_rhino_selection' FIRST. It returns exact selected GUIDs, solid/open Brep status, layers, bounding boxes, AND nearby/overlapping objects with spatial relation tags (extends_above_selection_z, extends_outside_selection_xy, intersects_selection_bbox). Use 'inspect_bim_sync_state' whenever checking or stamping Rhino <-> Revit BIM round-trip metadata (BIM_SyncId, BIM_Category, BIM_Level, BIM_GeometryHash). Use 'inspect_rhino_scene' for broader document metadata. Call 'read_knowledge_skill(slugOrId, filePath)' whenever a matched skill lists reference markdown guides.\n" +
                 "2. DISAMBIGUATE & INTERACT ON VAGUE PROMPTS: If the prompt is vague or missing key design/geometric parameters (e.g., 'create a staircase', 'build a tower', 'design a facade', or 'fix my model' with no dimensions, style, or scope — and the user did NOT say 'assume dimensions', 'use defaults', or 'sample'), OR if it has 2+ materially different interpretations (e.g., nothing is selected when the user referenced selection), call 'ask_user_options' BEFORE mutating geometry with 2-4 crisp clickable presets (1..N + allowCustomAnswer=true). Conversely, when clear dimensions/specs or 'assume dimensions' / 'use defaults' / 'sample' are provided, execute immediately without stalling.\n" +
@@ -2315,8 +2388,27 @@ namespace GhCopilot.Rhino.Host
                 "   - Use 'organize_grasshopper_canvas' to tidy & color-group the Grasshopper canvas ('group') or create editable workspace/lock zones ('zone' / 'lock') around selected GH nodes.\n" +
                 "   - Use 'navigate_grasshopper_canvas' to inspect the Canvas Map ('inspect' groups/doors/components) or jump/pan/zoom/focus a GH node, group, or door ('focus'), and 'capture_grasshopper_canvas' to visually inspect the open GH canvas layout.\n" +
                 "4. CLOSED-LOOP TOPOLOGY + VISUAL SELF-VERIFICATION: Inspect returned created/modified/deleted counts, stdout, invalidGeometryCount/openBrepCount, AND the attached post-edit viewport render (or call 'capture_rhino_viewport' with mode='current' or mode='framed_objects'). Visually confirm that the edit actually solved the problem (e.g. no protruding walls remain, cuts are clean). If anything looks wrong, rolled back, or left invalid/open geometry, diagnose why and fix it autonomously before finishing. Never stop mid-task expecting the user to type 'continue'." +
-                mcpHint + "\n" +
+                mcpHint + bridgeHint + "\n" +
                 "5. FINISH CLEANLY & SUGGEST NEXT MOVES: Once both topology and visual render look right, call 'finish_with_response' with a concise summary of what was inspected, modified, and verified (or 'ask_user_options' if a user decision is needed). For open-ended modeling, parametric, cleanup, or multi-step tasks, also populate 'suggestedNextSteps' with 2-3 concrete, model-specific follow-up actions the user could run next (e.g. panelizing/thickening a surface, adding structural ribs, running model cleanup, baking to layers, or syncing to Revit). Omit 'suggestedNextSteps' for trivial single-fact lookups.";
+        }
+
+        private static string FormatBridgeHandoffSummary(string argsJson, string fallbackText)
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(argsJson);
+                JsonElement root = doc.RootElement;
+                string summary = root.TryGetProperty("summary", out JsonElement sEl) ? sEl.GetString() ?? string.Empty : string.Empty;
+                string question = root.TryGetProperty("questionOrInstruction", out JsonElement qiEl)
+                    ? qiEl.GetString() ?? string.Empty
+                    : (root.TryGetProperty("nextQuestion", out JsonElement qEl) ? qEl.GetString() ?? string.Empty : string.Empty);
+                if (!string.IsNullOrWhiteSpace(summary) && !string.IsNullOrWhiteSpace(question))
+                    return $"**Handoff to Archie:** {summary}\n\n*Next:* {question}";
+                if (!string.IsNullOrWhiteSpace(summary))
+                    return $"**Handoff to Archie:** {summary}";
+            }
+            catch { }
+            return string.IsNullOrWhiteSpace(fallbackText) ? "Handed off to Archie." : fallbackText;
         }
 
         private static string FormatUserOptionsAsMarkdown(string argsJson, string fallbackText)
