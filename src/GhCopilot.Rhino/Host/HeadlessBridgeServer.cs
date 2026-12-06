@@ -1229,6 +1229,22 @@ namespace GhCopilot.Rhino.Host
                 {
                     userCancelled = _cancelledByUser || cancellationToken.IsCancellationRequested;
                 }
+                string cpKey = "default";
+                try
+                {
+                    RhinoApp.InvokeOnUiThread((Action)(() =>
+                    {
+                        string? dn = RhinoDoc.ActiveDoc?.Name;
+                        if (!string.IsNullOrWhiteSpace(dn)) cpKey = dn!.Trim();
+                    }));
+                }
+                catch { }
+                string stopReason = userCancelled
+                    ? "Stopped by user."
+                    : $"Mantis timed out after {timeoutSec}s before finishing.";
+                AgentRunCheckpoint? cp = AgentRunCheckpointStore.MarkInterrupted("rhino", cpKey, stopReason)
+                    ?? AgentRunCheckpointStore.GetActiveCheckpoint("rhino", cpKey);
+
                 if (userCancelled)
                 {
                     finishNote = "Stopped by user.";
@@ -1236,7 +1252,9 @@ namespace GhCopilot.Rhino.Host
                     {
                         Status = "cancelled",
                         Summary = "Stopped by user.",
-                        Host = host
+                        Host = host,
+                        CheckpointSavedSteps = cp != null ? Math.Max(cp.TurnCount, cp.CompletedSteps.Count) : 0,
+                        CheckpointSummary = cp?.LastThoughtOrPlan ?? string.Empty
                     };
                     cancelled.Errors.Add(cancelled.Summary);
                     return cancelled;
@@ -1247,19 +1265,35 @@ namespace GhCopilot.Rhino.Host
                 {
                     Status = "error",
                     Summary = $"Mantis timed out after {timeoutSec}s before finishing. Try raising AI Request Timeout in Settings (up to 900s) or splitting heavy geometry steps.",
-                    Host = host
+                    Host = host,
+                    CheckpointSavedSteps = cp != null ? Math.Max(cp.TurnCount, cp.CompletedSteps.Count) : 0,
+                    CheckpointSummary = cp?.LastThoughtOrPlan ?? string.Empty
                 };
                 timedOut.Errors.Add(timedOut.Summary);
                 return timedOut;
             }
             catch (Exception ex)
             {
+                string cpKey = "default";
+                try
+                {
+                    RhinoApp.InvokeOnUiThread((Action)(() =>
+                    {
+                        string? dn = RhinoDoc.ActiveDoc?.Name;
+                        if (!string.IsNullOrWhiteSpace(dn)) cpKey = dn!.Trim();
+                    }));
+                }
+                catch { }
+                AgentRunCheckpoint? cp = AgentRunCheckpointStore.MarkInterrupted("rhino", cpKey, ex.Message)
+                    ?? AgentRunCheckpointStore.GetActiveCheckpoint("rhino", cpKey);
                 finishNote = ex.Message;
                 var failed = new HeadlessPromptResponse
                 {
                     Status = "error",
                     Summary = ex.Message,
-                    Host = host
+                    Host = host,
+                    CheckpointSavedSteps = cp != null ? Math.Max(cp.TurnCount, cp.CompletedSteps.Count) : 0,
+                    CheckpointSummary = cp?.LastThoughtOrPlan ?? string.Empty
                 };
                 failed.Errors.Add(ex.Message);
                 return failed;

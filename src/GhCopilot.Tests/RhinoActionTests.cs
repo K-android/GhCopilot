@@ -974,6 +974,53 @@ namespace GhCopilot.Tests
             }
         }
 
+        [Fact]
+        public void AgentRunCheckpointStore_SavesMarksInterruptedFormatsResumeAndClears()
+        {
+            string tempPath = Path.Combine(Path.GetTempPath(), "ghcopilot_cp_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                Assert.True(GhCopilot.Core.Host.AgentRunCheckpointStore.IsResumePrompt("continue"));
+                Assert.True(GhCopilot.Core.Host.AgentRunCheckpointStore.IsResumePrompt("?"));
+                Assert.False(GhCopilot.Core.Host.AgentRunCheckpointStore.IsResumePrompt("Create a 10m canopy"));
+
+                GhCopilot.Core.Host.AgentRunCheckpointStore.SaveProgress(new GhCopilot.Core.Host.AgentRunCheckpoint
+                {
+                    Host = "rhino",
+                    SessionKey = "Canopy.3dm",
+                    DocumentTitle = "Canopy.3dm",
+                    OriginalPrompt = "Convert 3 frame Breps to hollow RHS",
+                    TurnCount = 2,
+                    LastThoughtOrPlan = "Part 1 done on bay 1; next translate bay 2 & 3 to (0,0,0) and Sweep1.",
+                    CompletedSteps = new List<string> { "Inspected 3 frames", "Built hollow bay 1" },
+                    KeyFindings = new List<string> { "farFromOrigin=true; offset=(-516000000,-2395150000,0)" },
+                    MutatedElementIds = new List<string> { "guid-1" }
+                }, tempPath);
+
+                var cp = GhCopilot.Core.Host.AgentRunCheckpointStore.MarkInterrupted("rhino", "Canopy.3dm", "Timed out after 180s", tempPath);
+                Assert.NotNull(cp);
+                Assert.Equal("interrupted", cp!.Status);
+
+                var loaded = GhCopilot.Core.Host.AgentRunCheckpointStore.GetActiveCheckpoint("rhino", "Canopy.3dm", overridePath: tempPath);
+                Assert.NotNull(loaded);
+                Assert.Equal(2, loaded!.TurnCount);
+
+                string resumeBlock = GhCopilot.Core.Host.AgentRunCheckpointStore.FormatResumeContext(loaded);
+                Assert.Contains("CONTINUE FROM PART 3", resumeBlock);
+                Assert.Contains("Convert 3 frame Breps to hollow RHS", resumeBlock);
+                Assert.Contains("farFromOrigin=true", resumeBlock);
+                Assert.Contains("guid-1", resumeBlock);
+                Assert.Contains("Timed out after 180s", resumeBlock);
+
+                GhCopilot.Core.Host.AgentRunCheckpointStore.ClearCheckpoint("rhino", "Canopy.3dm", tempPath);
+                Assert.Null(GhCopilot.Core.Host.AgentRunCheckpointStore.GetActiveCheckpoint("rhino", "Canopy.3dm", overridePath: tempPath));
+            }
+            finally
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            }
+        }
+
         private sealed class StubHttpHandler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;

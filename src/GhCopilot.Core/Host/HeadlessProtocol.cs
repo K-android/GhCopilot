@@ -121,6 +121,12 @@ namespace GhCopilot.Core.Host
 
         [JsonPropertyName("suggestedNextSteps")]
         public List<string> SuggestedNextSteps { get; set; } = new List<string>();
+
+        [JsonPropertyName("checkpointSavedSteps")]
+        public int CheckpointSavedSteps { get; set; }
+
+        [JsonPropertyName("checkpointSummary")]
+        public string CheckpointSummary { get; set; } = string.Empty;
     }
 
     public sealed class HeadlessEndpointInfo

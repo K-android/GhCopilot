@@ -817,6 +817,16 @@ namespace GhCopilot.Rhino.Host
                 initialPayload += $"\n[DOCUMENT WORKSPACE]: id={docWorkspace.WorkspaceId} | root={docWorkspace.RootDirectory}";
             }
 
+            string checkpointKey = string.IsNullOrWhiteSpace(beforeSnapshot?.DocumentName) ? "default" : beforeSnapshot.DocumentName.Trim();
+            AgentRunCheckpoint? activeCp = AgentRunCheckpointStore.GetActiveCheckpoint("rhino", checkpointKey);
+            if (activeCp != null && AgentRunCheckpointStore.IsResumePrompt(userText))
+            {
+                initialPayload += "\n\n" + AgentRunCheckpointStore.FormatResumeContext(activeCp);
+            }
+            string checkpointOrigPrompt = (activeCp != null && AgentRunCheckpointStore.IsResumePrompt(userText) && !string.IsNullOrWhiteSpace(activeCp.OriginalPrompt))
+                ? activeCp.OriginalPrompt
+                : userText;
+
             var messages = new List<LlmToolTurnMessage>
             {
                 new LlmToolTurnMessage
@@ -851,6 +861,9 @@ namespace GhCopilot.Rhino.Host
             var createdObjectIds = new List<string>();
             string dryRunSummary = string.Empty;
             string? lastLiveScriptJson = null;
+            string lastThoughtOrPlan = string.Empty;
+            var keyFindings = new List<string>();
+            int completedTurns = 0;
 
             await InvokeOnUiAsync(() =>
             {
@@ -907,10 +920,13 @@ namespace GhCopilot.Rhino.Host
                 promptTokens += turnResult.Usage.PromptTokens;
                 responseTokens += turnResult.Usage.ResponseTokens;
                 durationMs += turnResult.Usage.DurationMs;
+                completedTurns = turn;
 
-                if (turnResult.HasToolCalls && !string.IsNullOrWhiteSpace(turnResult.Text))
+                if (!string.IsNullOrWhiteSpace(turnResult.Text))
                 {
-                    ReportStage("🧠 Thought: " + turnResult.Text.Trim());
+                    lastThoughtOrPlan = turnResult.Text.Trim();
+                    if (turnResult.HasToolCalls)
+                        ReportStage("🧠 Thought: " + lastThoughtOrPlan);
                 }
 
                 messages.Add(new LlmToolTurnMessage
@@ -2038,6 +2054,33 @@ namespace GhCopilot.Rhino.Host
                     ToolResults = toolResults
                 });
 
+                foreach (LlmToolResult tr in toolResults)
+                {
+                    if (string.Equals(tr.ToolName, RhinoToolSchemaFactory.ToolFinishWithResponse, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    string compactJson = (tr.ResultJson ?? string.Empty).Replace("\r", " ").Replace("\n", " ").Trim();
+                    if (compactJson.Length > 340) compactJson = compactJson.Substring(0, 340) + "...";
+                    if (!string.IsNullOrWhiteSpace(compactJson))
+                    {
+                        keyFindings.Add($"[{tr.ToolName}{(tr.IsError ? " ERR" : "")}] {compactJson}");
+                        if (keyFindings.Count > 10) keyFindings.RemoveAt(0);
+                    }
+                }
+
+                AgentRunCheckpointStore.SaveProgress(new AgentRunCheckpoint
+                {
+                    Host = "rhino",
+                    SessionKey = checkpointKey,
+                    DocumentTitle = beforeSnapshot?.DocumentName ?? string.Empty,
+                    OriginalPrompt = checkpointOrigPrompt,
+                    Status = "in_progress",
+                    TurnCount = turn,
+                    LastThoughtOrPlan = lastThoughtOrPlan,
+                    CompletedSteps = new List<string>(allNotes),
+                    KeyFindings = new List<string>(keyFindings),
+                    MutatedElementIds = new List<string>(createdObjectIds)
+                });
+
                 if (finishedSummary != null)
                 {
                     break;
@@ -2046,13 +2089,17 @@ namespace GhCopilot.Rhino.Host
             }
             catch (OperationCanceledException)
             {
+                AgentRunCheckpointStore.MarkInterrupted("rhino", checkpointKey, $"Interrupted after {completedTurns} turn(s).");
                 if (!string.IsNullOrWhiteSpace(userText))
                 {
                     try
                     {
+                        string progressNote = allNotes.Count > 0
+                            ? "Completed before stop/timeout: " + string.Join("; ", allNotes.Take(6))
+                            : (!string.IsNullOrWhiteSpace(lastThoughtOrPlan) ? "Latest plan saved: " + lastThoughtOrPlan : string.Empty);
                         Session.CompleteTurn(
                             userText,
-                            "[Stopped by user before completion — prior requirements and selected options still apply unless the user changes them.]",
+                            "[Interrupted before completion — checkpoint saved. " + progressNote + " Prior requirements remain active.]",
                             AppSettings.DefaultMaxContextTokens);
                     }
                     catch { }
@@ -2065,8 +2112,9 @@ namespace GhCopilot.Rhino.Host
                 catch { }
                 throw;
             }
-            catch
+            catch (Exception ex)
             {
+                AgentRunCheckpointStore.MarkInterrupted("rhino", checkpointKey, ex.Message);
                 try
                 {
                     global::Rhino.RhinoApp.InvokeOnUiThread((Action)(() =>
@@ -2132,6 +2180,7 @@ namespace GhCopilot.Rhino.Host
                 responseTokens,
                 durationMs);
 
+            AgentRunCheckpointStore.ClearCheckpoint("rhino", checkpointKey);
             return FinishTurn(userText, new CopilotGenerationResponse
             {
                 IsSuccess = true,
@@ -2186,6 +2235,7 @@ namespace GhCopilot.Rhino.Host
                 "   - Use 'build_from_image_spec' for rebuilding isolated hard-surface objects from attached reference images into editable primitives (box/cylinder/sphere/cone/pipe with absolute coordinates) — read 'image-to-rhino' skill references first and limit visual iterations to 2 passes.\n" +
                 "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). Call 'lookup_rhino_api' before writing non-trivial RhinoCommon methods so signatures match the loaded Rhino version. In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), never call doc.Undo(), doc.Redo(), or modify UndoRecordingEnabled inside Python scripts (Mantis wraps edits in native Rhino commands automatically), and print concise counts/diagnostics.\n" +
                 "     * FAR-FROM-ORIGIN & CURVED NURBS IN-MEMORY SANDBOX: Whenever 'inspect_rhino_selection' reports farFromOrigin=true OR when creating hollow sections / offsetting / running Booleans on curved multi-face NURBS Breps, NEVER run Brep.CreateOffsetBrep or 3D Booleans directly in world GIS coordinates (they hang or lose precision). Instead, run an in-memory local-origin sandbox inside 'run_rhino_python': clone only target Breps (brep.DuplicateBrep()), translate clones to (0,0,0) via localOriginOffset, build clean hollow sections via Sweep1/Loft (outer + flipped inner profile) or curve offsets at origin, validate IsValid && IsSolid, and only then translate the finished Breps back and doc.Objects.Replace(...).\n" +
+                "     * WORK IN CHECKPOINTED PARTS ON HEAVY TASKS: When a task modifies multiple complex parts (e.g., 3+ curved frames or separate structural groups), work in clean incremental parts (inspect & plan -> test/apply part 1 -> apply remaining parts). Every completed turn/step is checkpointed to disk so nothing is lost if paused or resumed.\n" +
                 "   - Use 'save_live_script' whenever the user asks for a 'Live Script', reusable parametric .3dm assembly/frame with sliders, or edits parameters of an existing Live Script. Inside Live Script code, read values directly from pre-injected PARAMS dict / named parameter variables (never hardcode slider defaults) so sliders regenerate cleanly inside the .3dm.\n" +
                 "   - Use 'bake_grasshopper_to_rhino' to bake Grasshopper geometry into Rhino across 3 scopes ('selected', 'connected', 'document') with optional BIM discipline auto-layering or explicit target layer.\n" +
                 "   - Use 'cleanup_rhino_model' to audit (applyFixes=false) or clean (applyFixes=true) messy models (duplicates, micro-slivers, open Breps, Default-layer routing, empty layers).\n" +
