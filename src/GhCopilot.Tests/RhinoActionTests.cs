@@ -465,6 +465,8 @@ namespace GhCopilot.Tests
         [InlineData("create Revit walls along my curves on Level 1", false, CopilotWorkMode.Grasshopper)]
         [InlineData("query Revit elements and update their parameters", false, CopilotWorkMode.Grasshopper)]
         [InlineData("add DirectShape brep geometry in Rhino.Inside.Revit", false, CopilotWorkMode.Grasshopper)]
+        [InlineData("now cut it off hollow into 4 seperate walls 200mm thickness only ..will need it for revit transfer", false, CopilotWorkMode.RhinoDirect)]
+        [InlineData("make a 3m cube for revit transfer", true, CopilotWorkMode.Grasshopper)]
         [InlineData("panel this surface using LunchBox diamond panels", false, CopilotWorkMode.Grasshopper)]
         [InlineData("subdivide this mesh with Weaverbird", false, CopilotWorkMode.Grasshopper)]
         [InlineData("tween two curves using Pufferfish", false, CopilotWorkMode.Grasshopper)]

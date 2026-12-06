@@ -17,9 +17,28 @@ namespace GhCopilot.Core.Llm
             @"\b(?:grasshopper|\.gh|ghx|slider|sliders|panel|component|components|node|nodes|wire|wires|canvas|parametric|attractor|voronoi|delaunay|ghpython|python\s*script|cluster|recipe|flatten|graft|data\s*tree|definition|plugin|plugins|revit|rhino\.?\s*inside|rir|bim|directshape|toposolid|adaptive\s*component|curtain\s*wall|mullion|mullions|workset|worksets|category\s*picker|family\s*type|element\s*parameter|element\s*type|structural\s+(?:column|framing|beam|wall|floor)|lunchbox|pufferfish|weaverbird|kangaroo|karamba|ladybug|honeybee|elefront|human|dendro|galapagos|wallacei|anemone|metahopper|hops|cyclops|modelur|raven|(?:add|query|inspect|create|place|build)\s+(?:a\s+|the\s+|revit\s+)?(?:wall|walls|floor|floors|roof|roofs|ceiling|ceilings|column|columns|beam|beams|level|levels|grid|grids|element|elements|family|families|parameter|parameters|room|rooms|schedule|schedules|sheet|sheets))\b",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        private static readonly Regex StrictGrasshopperOnlyIntentRegex = new Regex(
+            @"\b(?:grasshopper|\.gh|ghx|slider|sliders|panel|component|components|node|nodes|wire|wires|canvas|parametric|attractor|voronoi|delaunay|ghpython|python\s*script|cluster|recipe|flatten|graft|data\s*tree|definition|plugin|plugins|rhino\.?\s*inside|rir|lunchbox|pufferfish|weaverbird|kangaroo|karamba|ladybug|honeybee|elefront|human|dendro|galapagos|wallacei|anemone|metahopper|hops|cyclops|modelur|raven)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex RevitTransferContextRegex = new Regex(
+            @"\b(?:for\s+revit(?:\s+transfer)?|revit\s+transfer|(?:transfer|send|export|bridge|sync|push|prep(?:are)?)\s+(?:it\s+|this\s+|these\s+|them\s+)?to\s+revit)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         public static bool HasExplicitGrasshopperIntent(string? prompt)
         {
-            return !string.IsNullOrWhiteSpace(prompt) && GrasshopperIntentRegex.IsMatch(prompt!);
+            string text = ExtractUserIntentText(prompt);
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            if (RevitTransferContextRegex.IsMatch(text) && !StrictGrasshopperOnlyIntentRegex.IsMatch(text))
+            {
+                return false;
+            }
+
+            return GrasshopperIntentRegex.IsMatch(text);
         }
 
         private static readonly Regex RhinoDirectIntentRegex = new Regex(
@@ -114,7 +133,7 @@ namespace GhCopilot.Core.Llm
                 }
 
                 bool hasDirectIntent = RhinoDirectIntentRegex.IsMatch(text);
-                bool hasGhIntent = GrasshopperIntentRegex.IsMatch(text);
+                bool hasGhIntent = HasExplicitGrasshopperIntent(text);
 
                 if (hasDirectIntent && !hasGhIntent)
                 {
