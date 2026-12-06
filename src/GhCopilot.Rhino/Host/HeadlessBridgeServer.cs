@@ -1201,11 +1201,11 @@ namespace GhCopilot.Rhino.Host
 
                 if (ghBridge is null || !ghBridge.IsCanvasCreated)
                 {
-                    finishNote = "Grasshopper canvas did not open within 25 seconds.";
+                    finishNote = "Grasshopper canvas did not open within 90 seconds.";
                     var missingGh = new HeadlessPromptResponse
                     {
                         Status = "error",
-                        Summary = "Grasshopper canvas did not open within 25 seconds. Please open Grasshopper in Rhino and retry, or choose 'Build directly in Rhino 3D'.",
+                        Summary = "Grasshopper canvas did not open within 90 seconds. Please open Grasshopper in Rhino and retry, or choose 'Build directly in Rhino 3D'.",
                         Host = host
                     };
                     missingGh.Errors.Add(missingGh.Summary);
@@ -1432,7 +1432,7 @@ namespace GhCopilot.Rhino.Host
                 return null;
             }
 
-            for (int i = 0; i < 80; i++)
+            for (int i = 0; i < 240; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 IGrasshopperHostBridge? bridge = CopilotHostRegistry.Grasshopper2Bridge;
@@ -1479,7 +1479,7 @@ namespace GhCopilot.Rhino.Host
                 return null;
             }
 
-            for (int i = 0; i < 100; i++)
+            for (int i = 0; i < 360; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 IGrasshopperHostBridge? bridge = CopilotHostRegistry.GrasshopperBridge;
