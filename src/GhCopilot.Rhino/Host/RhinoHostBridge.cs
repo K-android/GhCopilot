@@ -2359,11 +2359,11 @@ namespace GhCopilot.Rhino.Host
             if (isBridgeRead)
             {
                 bridgeHint = "\n\nSHARED BRIDGE MODE (ARCHIE <-> MANTIS — READ/EXPORT PHASE):\n" +
-                    "- You are collaborating with Archie (Revit) in a multi-hop semantic bridge session.\n" +
+                    "- You are collaborating with Archie (Revit) in a multi-hop semantic bridge session using R2R transfer strategies (no Rhino.Inside needed).\n" +
                     "- STRICT READ-ONLY MODEL GUARD: You MUST NOT permanently modify RhinoDoc geometry in this phase. Any accidental doc mutations in 'run_rhino_python' are automatically rolled back.\n" +
-                    "- Inspect Rhino selection/layers/UserText (`inspect_rhino_selection`, `inspect_rhino_scene`, `inspect_bim_sync_state`) and use `run_rhino_python` ONLY to inspect Breps, detect repeated vs unique profiles, compute placement transforms, and write `.sat` (ACIS) / `.3dm` / `manifest.json` files into the `BRIDGE_EXCHANGE_DIR` provided in the prompt.\n" +
-                    "- Stamp/preserve `BIM_SyncId`, `BIM_Category`, `BIM_Level`, `BIM_Family`, `BIM_Type`, `BIM_ConstraintNotes` in your exported manifest JSON so semantic round-trip tracking stays intact.\n" +
-                    "- Whenever Rhino-to-Revit representation is ambiguous (e.g., native Parametric `.rfa`, Adaptive Component `.rfa`, ACIS `.sat` Loadable `.rfa`, or DirectShape with BIM parameters), or after exporting manifests and inspecting geometry, pass structured findings (`summary`, `manifestPath`, `artifacts`, `questionOrInstruction`) to Archie via `handoff_to_archie` (or call `ask_user_options` ONLY if a Rhino-side user clarification is strictly needed before handoff).";
+                    "- Inspect Rhino selection/layers/UserText (`inspect_rhino_selection`, `inspect_rhino_scene`, `inspect_bim_sync_state`) and use `run_rhino_python` ONLY to inspect Breps/Meshes/Extrusions/Blocks/Curves, compute repetition signatures, bounding boxes, orientation flags (`isClosed`, `isHorizontal`, `isVertical`, `isPlanar`, `dx/dy/dz/thickness/area/volume`, `originDistanceMeters`, `isFarFromOrigin`), export ACIS `.sat` files (centroid-local at `(0,0,0)` for family/repeating geometry or world coordinates for DirectShape, or closed `boundaryLoops` / `centerlineStart`+`centerlineEnd` for native Floor/Wall), and write an R2R-compatible `manifest.json` (`sourceUnits`, `items[]` matching `BridgeManifestItem`) into `BRIDGE_EXCHANGE_DIR`.\n" +
+                    "- Stamp/preserve `BIM_SyncId`, `BIM_Category`, `BIM_Level`, `BIM_Family`, `BIM_Type`, `BIM_ConstraintNotes`, plus all object `UserText` in each manifest item so Archie can run R2R rule checks, ExtensibleStorage incremental sync, and per-element DirectShape fallback.\n" +
+                    "- Pass structured findings (`summary`, `manifestPath`, `artifacts`, `questionOrInstruction`) to Archie via `handoff_to_archie` (or call `ask_user_options` ONLY if a Rhino-side user clarification is strictly needed before handoff).";
             }
             else if (isBridgeWrite)
             {
