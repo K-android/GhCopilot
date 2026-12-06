@@ -200,7 +200,7 @@ namespace GhCopilot.Core.Rhino
                 new LlmToolDeclaration
                 {
                     Name = ToolRunRhinoPython,
-                    Description = "Execute a validated RhinoCommon Python script directly in the active Rhino document, wrapped in a single undo record with automatic rollback on runtime error or invalid geometry. Variables 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' (scriptcontext with sc.doc=doc) are pre-imported. Use this for complex spatial logic, Brep splitting/trimming against curved or sloped roofs, solid containment tests, capping trimmed walls, or batch per-object RhinoCommon edits where static JSON ops are insufficient. Print concise diagnostics with print(...).",
+                    Description = "Execute a validated RhinoCommon Python script directly in the active Rhino document, wrapped in a single undo record with automatic rollback on runtime error or invalid geometry. Variables 'doc', 'Rhino', 'rg', and 'sc' are pre-imported. Supply 'code' for a new script, OR pass 'scriptPath' (returned by a prior run) + 'patches' [{oldText, newText}] to fix/update an existing script in place without re-emitting the entire script. Write compact code without comment essays; print concise diagnostics with print(...).",
                     ParametersSchemaJson = JsonSerializer.Serialize(new
                     {
                         type = "object",
@@ -209,7 +209,27 @@ namespace GhCopilot.Core.Rhino
                             code = new
                             {
                                 type = "string",
-                                description = "IronPython/RhinoCommon script to execute against doc (RhinoDoc.ActiveDoc). Use System.Guid.Parse(...) for exact object GUIDs from inspect_rhino_selection."
+                                description = "IronPython/RhinoCommon script to execute against doc (omit when patching an existing scriptPath)."
+                            },
+                            scriptPath = new
+                            {
+                                type = "string",
+                                description = "Scratchpad .py path returned by a previous run_rhino_python call (supply with patches to edit & re-run)."
+                            },
+                            patches = new
+                            {
+                                type = "array",
+                                description = "Small search/replace diffs applied to scriptPath before running (saves output tokens on retries).",
+                                items = new
+                                {
+                                    type = "object",
+                                    properties = new
+                                    {
+                                        oldText = new { type = "string", description = "Exact text snippet to find in scriptPath." },
+                                        newText = new { type = "string", description = "Replacement text." }
+                                    },
+                                    required = new[] { "oldText", "newText" }
+                                }
                             },
                             description = new
                             {
@@ -222,7 +242,7 @@ namespace GhCopilot.Core.Rhino
                                 description = "Automatically undo if the script introduces new invalid Rhino geometry (default true)."
                             }
                         },
-                        required = new[] { "code" }
+                        required = Array.Empty<string>()
                     })
                 },
                 new LlmToolDeclaration

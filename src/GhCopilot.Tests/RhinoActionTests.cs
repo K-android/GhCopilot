@@ -1021,6 +1021,84 @@ namespace GhCopilot.Tests
             }
         }
 
+        [Fact]
+        public void ScriptScratchpadHelper_SavesAndPatchesCleanly()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "ghcopilot_sp_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string path = GhCopilot.Core.Host.ScriptScratchpadHelper.SaveScript(
+                    "a = 1\nb = 2\nprint(a + b)\n",
+                    "test_py",
+                    ".py",
+                    tempDir);
+                Assert.True(File.Exists(path));
+
+                bool ok = GhCopilot.Core.Host.ScriptScratchpadHelper.TryApplyPatches(
+                    path,
+                    new[] { new GhCopilot.Core.Host.ScriptPatchOp { OldText = "b = 2", NewText = "b = 5" } },
+                    out string updated,
+                    out string err,
+                    tempDir);
+                Assert.True(ok, err);
+                Assert.Contains("b = 5", updated);
+                Assert.Equal(updated, File.ReadAllText(path));
+
+                bool bad = GhCopilot.Core.Host.ScriptScratchpadHelper.TryApplyPatches(
+                    path,
+                    new[] { new GhCopilot.Core.Host.ScriptPatchOp { OldText = "not_in_file", NewText = "x" } },
+                    out _,
+                    out string badErr,
+                    tempDir);
+                Assert.False(bad);
+                Assert.Contains("not found", badErr);
+            }
+            finally
+            {
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void LlmMessageCompactor_StripsOlderToolImagesAndCompactsOldJsonWhilePreservingLatest()
+        {
+            string longJson = new string('x', 2000);
+            var msgs = new List<GhCopilot.Core.Llm.LlmToolTurnMessage>
+            {
+                new GhCopilot.Core.Llm.LlmToolTurnMessage { Role = "user", Text = "initial", ImageBase64 = "USER_IMG", ImageMimeType = "image/png" },
+                new GhCopilot.Core.Llm.LlmToolTurnMessage { Role = "assistant", Text = "step 1" },
+                new GhCopilot.Core.Llm.LlmToolTurnMessage
+                {
+                    Role = "tool",
+                    Text = "shot 1",
+                    ImageBase64 = "OLD_TOOL_IMG",
+                    ImageMimeType = "image/png",
+                    ToolResults = new List<GhCopilot.Core.Llm.LlmToolResult> { new GhCopilot.Core.Llm.LlmToolResult { ToolName = "t1", ResultJson = longJson } }
+                },
+                new GhCopilot.Core.Llm.LlmToolTurnMessage { Role = "assistant", Text = "step 2" },
+                new GhCopilot.Core.Llm.LlmToolTurnMessage { Role = "tool", Text = "ok" },
+                new GhCopilot.Core.Llm.LlmToolTurnMessage { Role = "assistant", Text = "step 3" },
+                new GhCopilot.Core.Llm.LlmToolTurnMessage
+                {
+                    Role = "tool",
+                    Text = "shot 2",
+                    ImageBase64 = "LATEST_TOOL_IMG",
+                    ImageMimeType = "image/png",
+                    ToolResults = new List<GhCopilot.Core.Llm.LlmToolResult> { new GhCopilot.Core.Llm.LlmToolResult { ToolName = "t2", ResultJson = longJson } }
+                }
+            };
+
+            GhCopilot.Core.Llm.LlmMessageCompactor.CompactInPlace(msgs, keepRecentMessages: 4, maxOldToolJsonChars: 300);
+
+            Assert.Equal("USER_IMG", msgs[0].ImageBase64);
+            Assert.Null(msgs[2].ImageBase64);
+            Assert.True(msgs[2].ToolResults[0].ResultJson.Length < 400);
+            Assert.Contains("compacted", msgs[2].ToolResults[0].ResultJson);
+            Assert.Equal("LATEST_TOOL_IMG", msgs[6].ImageBase64);
+            Assert.Equal(2000, msgs[6].ToolResults[0].ResultJson.Length);
+        }
+
         private sealed class StubHttpHandler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;

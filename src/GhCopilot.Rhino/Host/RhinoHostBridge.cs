@@ -885,6 +885,7 @@ namespace GhCopilot.Rhino.Host
                 LlmToolTurnResult turnResult;
                 try
                 {
+                    LlmMessageCompactor.CompactInPlace(messages);
                     turnResult = await _llmClient.GenerateToolTurnAsync(
                         apiKey,
                         settings.ModelId,
@@ -1036,6 +1037,8 @@ namespace GhCopilot.Rhino.Host
                     {
                         anyExecutionAttempted = true;
                         string code = string.Empty;
+                        string scriptPath = string.Empty;
+                        var patchOps = new List<ScriptPatchOp>();
                         string description = "RhinoCommon geometry edit";
                         bool rollbackOnInvalid = true;
 
@@ -1048,6 +1051,23 @@ namespace GhCopilot.Rhino.Host
                                 if (root.TryGetProperty("code", out JsonElement codeEl) && codeEl.ValueKind == JsonValueKind.String)
                                 {
                                     code = codeEl.GetString() ?? string.Empty;
+                                }
+                                if (root.TryGetProperty("scriptPath", out JsonElement spEl) && spEl.ValueKind == JsonValueKind.String)
+                                {
+                                    scriptPath = spEl.GetString() ?? string.Empty;
+                                }
+                                if (root.TryGetProperty("patches", out JsonElement patchesEl) && patchesEl.ValueKind == JsonValueKind.Array)
+                                {
+                                    foreach (JsonElement pEl in patchesEl.EnumerateArray())
+                                    {
+                                        if (pEl.ValueKind != JsonValueKind.Object) continue;
+                                        string oldTxt = pEl.TryGetProperty("oldText", out JsonElement ot) && ot.ValueKind == JsonValueKind.String ? (ot.GetString() ?? "")
+                                            : (pEl.TryGetProperty("old", out JsonElement o2) && o2.ValueKind == JsonValueKind.String ? (o2.GetString() ?? "") : "");
+                                        string newTxt = pEl.TryGetProperty("newText", out JsonElement nt) && nt.ValueKind == JsonValueKind.String ? (nt.GetString() ?? "")
+                                            : (pEl.TryGetProperty("new", out JsonElement n2) && n2.ValueKind == JsonValueKind.String ? (n2.GetString() ?? "") : "");
+                                        if (!string.IsNullOrEmpty(oldTxt))
+                                            patchOps.Add(new ScriptPatchOp { OldText = oldTxt, NewText = newTxt });
+                                    }
                                 }
                                 if (root.TryGetProperty("description", out JsonElement descEl) && descEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(descEl.GetString()))
                                 {
@@ -1067,6 +1087,37 @@ namespace GhCopilot.Rhino.Host
                                 CallId = call.Id,
                                 ToolName = toolName,
                                 ResultJson = JsonSerializer.Serialize(new { ok = false, error = "Invalid run_rhino_python arguments: " + ex.Message }),
+                                IsError = true
+                            });
+                            continue;
+                        }
+
+                        string savedScriptPath = scriptPath.Trim();
+                        if (string.IsNullOrWhiteSpace(code) && !string.IsNullOrWhiteSpace(savedScriptPath))
+                        {
+                            if (!ScriptScratchpadHelper.TryApplyPatches(savedScriptPath, patchOps, out code, out string patchErr))
+                            {
+                                toolResults.Add(new LlmToolResult
+                                {
+                                    CallId = call.Id,
+                                    ToolName = toolName,
+                                    ResultJson = JsonSerializer.Serialize(new { ok = false, scriptPath = savedScriptPath, error = patchErr }),
+                                    IsError = true
+                                });
+                                continue;
+                            }
+                        }
+                        else if (!string.IsNullOrWhiteSpace(code))
+                        {
+                            savedScriptPath = ScriptScratchpadHelper.SaveScript(code, "rhino_py", ".py");
+                        }
+                        else
+                        {
+                            toolResults.Add(new LlmToolResult
+                            {
+                                CallId = call.Id,
+                                ToolName = toolName,
+                                ResultJson = JsonSerializer.Serialize(new { ok = false, error = "Provide either 'code' or 'scriptPath'." }),
                                 IsError = true
                             });
                             continue;
@@ -1117,6 +1168,7 @@ namespace GhCopilot.Rhino.Host
                             ResultJson = JsonSerializer.Serialize(new
                             {
                                 ok = pyRes.Ok,
+                                scriptPath = savedScriptPath,
                                 rolledBack = pyRes.RolledBack,
                                 error = pyRes.Error,
                                 stdout = pyRes.Stdout,
@@ -2236,6 +2288,7 @@ namespace GhCopilot.Rhino.Host
                 "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). Call 'lookup_rhino_api' before writing non-trivial RhinoCommon methods so signatures match the loaded Rhino version. In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), never call doc.Undo(), doc.Redo(), or modify UndoRecordingEnabled inside Python scripts (Mantis wraps edits in native Rhino commands automatically), and print concise counts/diagnostics.\n" +
                 "     * FAR-FROM-ORIGIN & CURVED NURBS IN-MEMORY SANDBOX: Whenever 'inspect_rhino_selection' reports farFromOrigin=true OR when creating hollow sections / offsetting / running Booleans on curved multi-face NURBS Breps, NEVER run Brep.CreateOffsetBrep or 3D Booleans directly in world GIS coordinates (they hang or lose precision). Instead, run an in-memory local-origin sandbox inside 'run_rhino_python': clone only target Breps (brep.DuplicateBrep()), translate clones to (0,0,0) via localOriginOffset, build clean hollow sections via Sweep1/Loft (outer + flipped inner profile) or curve offsets at origin, validate IsValid && IsSolid, and only then translate the finished Breps back and doc.Objects.Replace(...).\n" +
                 "     * WORK IN CHECKPOINTED PARTS ON HEAVY TASKS: When a task modifies multiple complex parts (e.g., 3+ curved frames or separate structural groups), work in clean incremental parts (inspect & plan -> test/apply part 1 -> apply remaining parts). Every completed turn/step is checkpointed to disk so nothing is lost if paused or resumed.\n" +
+                "     * TERSE CODE & PATCH RETRIES: Write compact Python without comment essays or docstrings. When fixing a prior run_rhino_python error, pass its returned scriptPath + minimal patches ([{oldText, newText}]) instead of re-emitting the whole script. Keep live thoughts to 1 short sentence and finish_with_response crisp (2-4 tight bullets).\n" +
                 "   - Use 'save_live_script' whenever the user asks for a 'Live Script', reusable parametric .3dm assembly/frame with sliders, or edits parameters of an existing Live Script. Inside Live Script code, read values directly from pre-injected PARAMS dict / named parameter variables (never hardcode slider defaults) so sliders regenerate cleanly inside the .3dm.\n" +
                 "   - Use 'bake_grasshopper_to_rhino' to bake Grasshopper geometry into Rhino across 3 scopes ('selected', 'connected', 'document') with optional BIM discipline auto-layering or explicit target layer.\n" +
                 "   - Use 'cleanup_rhino_model' to audit (applyFixes=false) or clean (applyFixes=true) messy models (duplicates, micro-slivers, open Breps, Default-layer routing, empty layers).\n" +

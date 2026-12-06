@@ -639,11 +639,22 @@ namespace GhCopilot.Core.Llm
                     }
                 }
 
+                bool useThinkingCap = SupportsGeminiThinkingBudget(normalizedModelId);
+                int thinkingBudget = useThinkingCap ? ComputeAdaptiveThinkingBudget(normalizedModelId, messages) : 0;
+
+                var genCfg = new Dictionary<string, object>
+                {
+                    ["temperature"] = 0.1,
+                    ["maxOutputTokens"] = 4096
+                };
+                if (useThinkingCap)
+                    genCfg["thinkingConfig"] = new { thinkingBudget = thinkingBudget };
+
                 var payload = new Dictionary<string, object>
                 {
                     ["systemInstruction"] = new { parts = new[] { new { text = systemInstruction ?? string.Empty } } },
                     ["contents"] = contentsList,
-                    ["generationConfig"] = new { temperature = 0.1 }
+                    ["generationConfig"] = genCfg
                 };
 
                 if (tools != null && tools.Count > 0)
@@ -669,13 +680,27 @@ namespace GhCopilot.Core.Llm
                 foreach (JsonDocument d in tempDocs) d.Dispose();
             }
 
-            using var request = new HttpRequestMessage(HttpMethod.Post, url)
+            string responseBody;
+            try
             {
-                Content = new StringContent(requestJson, Encoding.UTF8, "application/json")
-            };
-            request.Headers.Add("x-goog-api-key", apiKey);
-
-            string responseBody = await SendAndReadBodyAsync(request, apiKey, timeout, cancellationToken).ConfigureAwait(false);
+                using var request = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(requestJson, Encoding.UTF8, "application/json")
+                };
+                request.Headers.Add("x-goog-api-key", apiKey);
+                responseBody = await SendAndReadBodyAsync(request, apiKey, timeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (LlmApiException apiEx) when (apiEx.StatusCode == HttpStatusCode.BadRequest && SupportsGeminiThinkingBudget(normalizedModelId))
+            {
+                // Fallback automatically if a proxy or model variant rejects thinkingConfig.
+                string fallbackJson = StripThinkingConfigFromJson(requestJson);
+                using var fallbackReq = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(fallbackJson, Encoding.UTF8, "application/json")
+                };
+                fallbackReq.Headers.Add("x-goog-api-key", apiKey);
+                responseBody = await SendAndReadBodyAsync(fallbackReq, apiKey, timeout, cancellationToken).ConfigureAwait(false);
+            }
             using JsonDocument doc = ParseJsonDocument(responseBody, apiKey);
 
             if (!doc.RootElement.TryGetProperty("candidates", out JsonElement candidates) ||
@@ -1051,6 +1076,10 @@ namespace GhCopilot.Core.Llm
                     ["temperature"] = 0.1,
                     ["messages"] = msgList
                 };
+                bool isOpenAiReasoning = normalizedModelId.StartsWith("o1", StringComparison.OrdinalIgnoreCase) ||
+                                         normalizedModelId.StartsWith("o3", StringComparison.OrdinalIgnoreCase) ||
+                                         normalizedModelId.StartsWith("o4", StringComparison.OrdinalIgnoreCase);
+                payload[isOpenAiReasoning ? "max_completion_tokens" : "max_tokens"] = 4096;
 
                 if (tools != null && tools.Count > 0)
                 {
@@ -1774,6 +1803,62 @@ namespace GhCopilot.Core.Llm
             }
 
             return (FinalizeExtractedText(sb.ToString(), stripCodeFences, "Gemini"), promptTokens, responseTokens);
+        }
+
+        private static bool SupportsGeminiThinkingBudget(string normalizedModelId)
+        {
+            if (string.IsNullOrWhiteSpace(normalizedModelId)) return false;
+            string m = normalizedModelId.Trim().ToLowerInvariant();
+            return m.StartsWith("gemini-2.5", StringComparison.Ordinal) ||
+                   m.StartsWith("gemini-3", StringComparison.Ordinal) ||
+                   m.StartsWith("gemini-4", StringComparison.Ordinal);
+        }
+
+        private static int ComputeAdaptiveThinkingBudget(string normalizedModelId, IReadOnlyList<LlmToolTurnMessage>? messages)
+        {
+            bool hasRecentError = false;
+            if (messages != null && messages.Count > 0)
+            {
+                LlmToolTurnMessage last = messages[messages.Count - 1];
+                if (last?.ToolResults != null)
+                {
+                    foreach (LlmToolResult tr in last.ToolResults)
+                    {
+                        if (tr != null && tr.IsError) { hasRecentError = true; break; }
+                    }
+                }
+            }
+
+            string lower = (normalizedModelId ?? string.Empty).ToLowerInvariant();
+            bool isHeavyModel = lower.Contains("pro") || lower.Contains("carbon") || lower.Contains("neon") || lower.Contains("ultra");
+            return (hasRecentError || isHeavyModel) ? 2560 : 1024;
+        }
+
+        private static string StripThinkingConfigFromJson(string requestJson)
+        {
+            try
+            {
+                var root = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(requestJson);
+                if (root != null && root.TryGetValue("generationConfig", out JsonElement gcEl) && gcEl.ValueKind == JsonValueKind.Object)
+                {
+                    var gcDict = new Dictionary<string, object>();
+                    foreach (JsonProperty p in gcEl.EnumerateObject())
+                    {
+                        if (!string.Equals(p.Name, "thinkingConfig", StringComparison.OrdinalIgnoreCase))
+                            gcDict[p.Name] = p.Value.Clone();
+                    }
+                    var updated = new Dictionary<string, object>();
+                    foreach (var kv in root)
+                    {
+                        updated[kv.Key] = string.Equals(kv.Key, "generationConfig", StringComparison.OrdinalIgnoreCase)
+                            ? (object)gcDict
+                            : kv.Value.Clone();
+                    }
+                    return JsonSerializer.Serialize(updated);
+                }
+            }
+            catch { }
+            return requestJson;
         }
 
         private static (string Text, int PromptTokens, int ResponseTokens) ExtractAnthropicTextAndUsage(
