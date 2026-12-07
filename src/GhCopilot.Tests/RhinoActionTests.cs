@@ -949,6 +949,18 @@ namespace GhCopilot.Tests
         }
 
         [Fact]
+        public void MantisPythonHelpers_ExposesFastDecodeHollowAndZeroBooleanAnnularHelpers()
+        {
+            string preamble = MantisPythonHelpers.BuildPreamble();
+            Assert.Contains("def _join_annular_hollow(", preamble);
+            Assert.Contains("def decode_brep(", preamble);
+            Assert.Contains("def hollow_brep(", preamble);
+            Assert.Contains("CreateShell", preamble);
+            Assert.Contains("to_origin", preamble);
+            Assert.Contains("from_origin", preamble);
+        }
+
+        [Fact]
         public void MantisLiveProgressWriter_WritesThoughtPlanAndStageJsonAtomically()
         {
             string tempFile = Path.Combine(Path.GetTempPath(), "mantis_prog_" + Guid.NewGuid().ToString("N") + ".json");

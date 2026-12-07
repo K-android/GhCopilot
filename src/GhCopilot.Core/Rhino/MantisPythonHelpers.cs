@@ -86,6 +86,45 @@ class _MantisHelpers(object):
                 b = capped
         return b
 
+    def _naked_loops(self, brep, tol):
+        if brep is None:
+            return []
+        naked_edges = [e.DuplicateCurve() for e in brep.Edges if e.Valence == rg.EdgeAdjacency.Naked]
+        if not naked_edges:
+            return []
+        joined = rg.Curve.JoinCurves(naked_edges, tol * 2.0)
+        return list(joined) if joined else []
+
+    def _join_annular_hollow(self, outer_wall, inner_wall, tol):
+        if outer_wall is None or inner_wall is None:
+            return None
+        iw = inner_wall.DuplicateBrep()
+        iw.Flip()
+        outer_loops = self._naked_loops(outer_wall, tol)
+        inner_loops = self._naked_loops(iw, tol)
+        pieces = [outer_wall, iw]
+        if outer_loops and len(outer_loops) == len(inner_loops):
+            for ol in outer_loops:
+                oc = ol.PointAtStart
+                best_il = None
+                best_d = 1e18
+                for il in inner_loops:
+                    d = oc.DistanceTo(il.PointAtStart)
+                    if d < best_d:
+                        best_d = d
+                        best_il = il
+                if best_il is not None:
+                    caps = rg.Brep.CreatePlanarBreps([ol, best_il], tol)
+                    if caps:
+                        for c in caps:
+                            pieces.append(c)
+        joined = rg.Brep.JoinBreps(pieces, tol)
+        if joined and len(joined) == 1 and joined[0].IsValid and joined[0].IsSolid:
+            if joined[0].SolidOrientation == rg.BrepSolidOrientation.Inward:
+                joined[0].Flip()
+            return joined[0]
+        return None
+
     def make_hollow_rhs(self, rail, width, height, thickness, tol=None):
         if rail is None or thickness <= 0 or width <= 2.0 * thickness or height <= 2.0 * thickness:
             return None
@@ -98,17 +137,27 @@ class _MantisHelpers(object):
         ihw, ihh = (width - 2.0 * thickness) * 0.5, (height - 2.0 * thickness) * 0.5
         outer_crv = rg.Rectangle3d(plane, rg.Interval(-hw, hw), rg.Interval(-hh, hh)).ToNurbsCurve()
         inner_crv = rg.Rectangle3d(plane, rg.Interval(-ihw, ihw), rg.Interval(-ihh, ihh)).ToNurbsCurve()
+        if rail.IsClosed:
+            outer_wall = self._sweep_closed_profile(rail, [outer_crv], t, cap_planar=True)
+            inner_wall = self._sweep_closed_profile(rail, [inner_crv], t, cap_planar=True)
+            if outer_wall is None or inner_wall is None:
+                return None
+            inner_wall.Flip()
+            joined = rg.Brep.JoinBreps([outer_wall, inner_wall], t)
+            if joined and len(joined) == 1 and joined[0].IsValid:
+                if joined[0].SolidOrientation == rg.BrepSolidOrientation.Inward:
+                    joined[0].Flip()
+                return joined[0]
+        else:
+            outer_wall = self._sweep_closed_profile(rail, [outer_crv], t, cap_planar=False)
+            inner_wall = self._sweep_closed_profile(rail, [inner_crv], t, cap_planar=False)
+            fast_solid = self._join_annular_hollow(outer_wall, inner_wall, t)
+            if fast_solid is not None:
+                return fast_solid
         outer_brep = self._sweep_closed_profile(rail, [outer_crv], t, cap_planar=True)
         inner_brep = self._sweep_closed_profile(rail, [inner_crv], t, cap_planar=True)
         if outer_brep is None or inner_brep is None:
             return None
-        inner_brep.Flip()
-        if rail.IsClosed:
-            joined = rg.Brep.JoinBreps([outer_brep, inner_brep], t)
-            if joined and len(joined) == 1:
-                if not joined[0].IsSolid:
-                    joined[0].Flip()
-                return joined[0]
         diff = rg.Brep.CreateBooleanDifference(outer_brep, inner_brep, t)
         if diff and len(diff) > 0:
             return diff[0]
@@ -125,21 +174,112 @@ class _MantisHelpers(object):
         r_in = r_out - thickness
         c_out = rg.Circle(plane, r_out).ToNurbsCurve()
         c_in = rg.Circle(plane, r_in).ToNurbsCurve()
+        if rail.IsClosed:
+            outer_wall = self._sweep_closed_profile(rail, [c_out], t, cap_planar=True)
+            inner_wall = self._sweep_closed_profile(rail, [c_in], t, cap_planar=True)
+            if outer_wall is None or inner_wall is None:
+                return None
+            inner_wall.Flip()
+            joined = rg.Brep.JoinBreps([outer_wall, inner_wall], t)
+            if joined and len(joined) == 1 and joined[0].IsValid:
+                if joined[0].SolidOrientation == rg.BrepSolidOrientation.Inward:
+                    joined[0].Flip()
+                return joined[0]
+        else:
+            outer_wall = self._sweep_closed_profile(rail, [c_out], t, cap_planar=False)
+            inner_wall = self._sweep_closed_profile(rail, [c_in], t, cap_planar=False)
+            fast_solid = self._join_annular_hollow(outer_wall, inner_wall, t)
+            if fast_solid is not None:
+                return fast_solid
         outer_brep = self._sweep_closed_profile(rail, [c_out], t, cap_planar=True)
         inner_brep = self._sweep_closed_profile(rail, [c_in], t, cap_planar=True)
         if outer_brep is None or inner_brep is None:
             return None
-        inner_brep.Flip()
-        if rail.IsClosed:
-            joined = rg.Brep.JoinBreps([outer_brep, inner_brep], t)
-            if joined and len(joined) == 1:
-                if not joined[0].IsSolid:
-                    joined[0].Flip()
-                return joined[0]
         diff = rg.Brep.CreateBooleanDifference(outer_brep, inner_brep, t)
         if diff and len(diff) > 0:
             return diff[0]
         return outer_brep
+
+    def decode_brep(self, brep):
+        if brep is None:
+            return None
+        bb = brep.GetBoundingBox(True)
+        c = bb.Center if bb.IsValid else rg.Point3d.Origin
+        sz = bb.Diagonal if bb.IsValid else rg.Vector3d.Zero
+        planar = []
+        curved = []
+        planar_areas = []
+        for idx, face in enumerate(brep.Faces):
+            is_pl = False
+            try:
+                is_pl = face.IsPlanar()
+            except Exception:
+                is_pl = False
+            amp = rg.AreaMassProperties.Compute(face)
+            area = amp.Area if amp is not None else 0.0
+            if is_pl:
+                planar.append(idx)
+                planar_areas.append((area, idx))
+            else:
+                curved.append(idx)
+        planar_areas.sort()
+        end_caps = [pair[1] for pair in planar_areas[:2]] if len(planar_areas) >= 2 and curved else []
+        far = max(abs(c.X), abs(c.Y), abs(c.Z)) > 10000.0
+        return {
+            'face_count': brep.Faces.Count,
+            'is_solid': bool(brep.IsSolid),
+            'planar_face_indices': planar,
+            'curved_face_indices': curved,
+            'end_cap_indices': end_caps,
+            'bbox_size': [round(abs(bb.Max.X - bb.Min.X), 3), round(abs(bb.Max.Y - bb.Min.Y), 3), round(abs(bb.Max.Z - bb.Min.Z), 3)] if bb.IsValid else [0, 0, 0],
+            'center': [round(c.X, 3), round(c.Y, 3), round(c.Z, 3)],
+            'far_from_origin': far
+        }
+
+    def hollow_brep(self, brep, thickness, open_ends=True, remove_face_indices=None, tol=None):
+        if brep is None or thickness <= 0:
+            return None
+        t = tol if tol is not None else max(doc.ModelAbsoluteTolerance, 1e-3)
+        local_list, vec = self.to_origin([brep])
+        if not local_list:
+            return None
+        local = local_list[0]
+        if not isinstance(local, rg.Brep):
+            return None
+        if local.SolidOrientation == rg.BrepSolidOrientation.Inward:
+            local.Flip()
+        rm = list(remove_face_indices) if remove_face_indices is not None else []
+        if open_ends and not rm:
+            info = self.decode_brep(local)
+            if info and info.get('end_cap_indices'):
+                rm = info['end_cap_indices']
+        res_brep = None
+        try:
+            rm_sys = System.Array[int](rm)
+            shelled = rg.Brep.CreateShell(local, rm_sys, -abs(float(thickness)), t)
+            if shelled and len(shelled) > 0:
+                best = shelled[0] if len(shelled) == 1 else (rg.Brep.JoinBreps(shelled, t)[0] if rg.Brep.JoinBreps(shelled, t) else shelled[0])
+                if best is not None and best.IsValid and (best.IsSolid or not open_ends):
+                    res_brep = best
+        except Exception:
+            res_brep = None
+        if res_brep is None:
+            try:
+                keep_faces = [local.Faces[i].DuplicateFace(False) for i in range(local.Faces.Count) if i not in rm]
+                wall_parts = rg.Brep.JoinBreps(keep_faces, t) if keep_faces else None
+                if wall_parts and len(wall_parts) > 0:
+                    off_res = rg.Brep.CreateOffsetBrep(wall_parts[0], -abs(float(thickness)), True, False, t)
+                    if off_res and len(off_res) > 0 and off_res[0] and len(off_res[0]) > 0:
+                        cand = off_res[0][0]
+                        if cand is not None and cand.IsValid and cand.IsSolid:
+                            res_brep = cand
+            except Exception:
+                res_brep = None
+        if res_brep is None or not res_brep.IsValid:
+            return None
+        if res_brep.SolidOrientation == rg.BrepSolidOrientation.Inward:
+            res_brep.Flip()
+        return self.from_origin([res_brep], vec)[0]
 
     def safe_replace(self, obj_or_id, new_brep):
         if new_brep is None or not new_brep.IsValid:
