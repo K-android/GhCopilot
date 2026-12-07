@@ -354,7 +354,21 @@ namespace GhCopilot.Core.Llm
                    ...
                    ```
                    When included, use box-drawing characters (┌ ─ ┐ │ └ ┘ ──► ▼) and keep lines under 44 characters so they fit cleanly in a chat bubble.
-                5. Ask 1–3 brief, targeted clarifying questions if any dimensions, counts, style, or materials are open (otherwise confirm readiness) — and let the user know they can reply to tweak the plan or click '✓ Approve & Build' (or reply "build it") to run it immediately.
+                5. Ask 1–4 brief, targeted clarifying questions if any dimensions, counts, targets, style, or materials are open (otherwise confirm readiness) — and let the user know they can reply to tweak the plan or click '✓ Approve & Build' (or reply "build it") to run it immediately.
+                6. INTERACTIVE MULTI-CHOICE Q&A BLOCK: Whenever you ask 1 or more clarifying questions, ALSO include a fenced ```questions JSON block at the very end of your reply so the UI renders a clickable multiple-choice Q&A set (the UI automatically adds an 'Other' text box to every question, so provide 3–5 concrete selectable options per question):
+                   ```questions
+                   [
+                     {
+                       "id": "q1",
+                       "question": "Short clear question?",
+                       "options": [
+                         { "id": "1", "label": "Option A", "description": "Brief effect", "recommended": true },
+                         { "id": "2", "label": "Option B", "description": "Brief effect" },
+                         { "id": "3", "label": "Option C", "description": "Brief effect" }
+                       ]
+                     }
+                   ]
+                   ```
                 """);
 
             if (installedPlugins != null && installedPlugins.Count > 0)

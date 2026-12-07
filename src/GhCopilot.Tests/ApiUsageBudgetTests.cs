@@ -30,7 +30,7 @@ namespace GhCopilot.Tests
 
             try
             {
-                var fixedUtc = new DateTime(2026, 12, 7, 10, 0, 0, DateTimeKind.Utc);
+                var fixedUtc = DateTime.UtcNow;
                 ApiUsageBudgetStore.RecordUsage("Gemini", "gemini-4-hydrogen", 1_000_000, 100_000, 1200, "tool_turn", null, ledgerPath, fixedUtc);
                 ApiUsageBudgetStore.RecordUsage("Gemini", "gemini-2.5-flash", 1_000_000, 0, 500, "text", null, ledgerPath, fixedUtc.AddDays(-2));
 
@@ -66,7 +66,7 @@ namespace GhCopilot.Tests
 
             try
             {
-                var fixedUtc = new DateTime(2026, 12, 7, 10, 0, 0, DateTimeKind.Utc);
+                var fixedUtc = DateTime.UtcNow;
                 ApiUsageBudgetStore.SavePolicy(new ApiBudgetPolicy
                 {
                     DailyLimitUsd = 2.00,
