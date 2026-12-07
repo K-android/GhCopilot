@@ -316,6 +316,7 @@ namespace GhCopilot.Core.Llm
             string cleanKey = SanitizeApiKey(apiKey);
             string normalizedProvider = NormalizeProvider(provider);
             string normalizedModel = NormalizeModelId(modelId);
+            Settings.ApiUsageBudgetStore.EnforceBudgetBeforeRequest(normalizedProvider, customEndpointUrl);
             var stopwatch = Stopwatch.StartNew();
 
             (string Text, int PromptTokens, int ResponseTokens) raw = await GenerateGraphJsonCoreAsync(
@@ -340,6 +341,7 @@ namespace GhCopilot.Core.Llm
                 ModelId = normalizedModel
             };
             LastCallUsage = usage;
+            Settings.ApiUsageBudgetStore.RecordUsage(normalizedProvider, normalizedModel, usage.PromptTokens, usage.ResponseTokens, usage.DurationMs, "graph_json", customEndpointUrl);
             return new LlmCallResult(raw.Text, usage);
         }
 
@@ -387,6 +389,7 @@ namespace GhCopilot.Core.Llm
             string cleanKey = SanitizeApiKey(apiKey);
             string normalizedProvider = NormalizeProvider(provider);
             string normalizedModel = NormalizeModelId(modelId);
+            Settings.ApiUsageBudgetStore.EnforceBudgetBeforeRequest(normalizedProvider, customEndpointUrl);
             var stopwatch = Stopwatch.StartNew();
 
             (string Text, int PromptTokens, int ResponseTokens) raw;
@@ -445,6 +448,7 @@ namespace GhCopilot.Core.Llm
                 ModelId = normalizedModel
             };
             LastCallUsage = usage;
+            Settings.ApiUsageBudgetStore.RecordUsage(normalizedProvider, normalizedModel, usage.PromptTokens, usage.ResponseTokens, usage.DurationMs, "text", customEndpointUrl);
             return new LlmCallResult(raw.Text, usage);
         }
 
@@ -467,6 +471,7 @@ namespace GhCopilot.Core.Llm
             string cleanKey = SanitizeApiKey(apiKey);
             ValidateKeyAndModel(cleanKey, modelId, out string normalizedModel);
             string normalizedProvider = NormalizeProvider(provider);
+            Settings.ApiUsageBudgetStore.EnforceBudgetBeforeRequest(normalizedProvider, customEndpointUrl);
             TimeSpan effectiveTimeout = timeout ?? TimeSpan.FromSeconds(Settings.AppSettings.DefaultRequestTimeoutSeconds);
             var stopwatch = Stopwatch.StartNew();
 
@@ -514,6 +519,7 @@ namespace GhCopilot.Core.Llm
             result.Usage.Provider = normalizedProvider;
             result.Usage.ModelId = normalizedModel;
             LastCallUsage = result.Usage;
+            Settings.ApiUsageBudgetStore.RecordUsage(normalizedProvider, normalizedModel, result.Usage.PromptTokens, result.Usage.ResponseTokens, result.Usage.DurationMs, "tool_turn", customEndpointUrl);
             return result;
         }
 
