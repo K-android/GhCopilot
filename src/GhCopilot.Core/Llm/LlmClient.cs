@@ -403,10 +403,17 @@ namespace GhCopilot.Core.Llm
             }
             else
             {
-                object generationConfig = new
+                bool useThinking = SupportsGeminiThinkingBudget(modelId);
+                var effortProfile = ResolveEffortProfile(modelId);
+                var generationConfig = new Dictionary<string, object>
                 {
-                    temperature = 0.2
+                    ["temperature"] = 0.2,
+                    ["maxOutputTokens"] = effortProfile.ToolMaxOutputTokens
                 };
+                if (useThinking)
+                {
+                    generationConfig["thinkingConfig"] = new { thinkingBudget = effortProfile.GeminiThinkingBudget };
+                }
 
                 try
                 {
@@ -649,13 +656,15 @@ namespace GhCopilot.Core.Llm
                     }
                 }
 
+                bool hasRecentErr = HasRecentToolError(messages);
+                var effortProfile = ResolveEffortProfile(normalizedModelId, hasRecentErr);
                 bool useThinkingCap = SupportsGeminiThinkingBudget(normalizedModelId);
-                int thinkingBudget = useThinkingCap ? ComputeAdaptiveThinkingBudget(normalizedModelId, messages) : 0;
+                int thinkingBudget = useThinkingCap ? effortProfile.GeminiThinkingBudget : 0;
 
                 var genCfg = new Dictionary<string, object>
                 {
                     ["temperature"] = 0.1,
-                    ["maxOutputTokens"] = 8192
+                    ["maxOutputTokens"] = effortProfile.ToolMaxOutputTokens
                 };
                 if (useThinkingCap)
                     genCfg["thinkingConfig"] = new { thinkingBudget = thinkingBudget };
@@ -923,10 +932,11 @@ namespace GhCopilot.Core.Llm
                     }
                 }
 
+                var effortProfile = ResolveEffortProfile(normalizedModelId, HasRecentToolError(messages));
                 var payload = new Dictionary<string, object>
                 {
                     ["model"] = normalizedModelId,
-                    ["max_tokens"] = 8192,
+                    ["max_tokens"] = effortProfile.ToolMaxOutputTokens,
                     ["temperature"] = 0.1,
                     ["system"] = systemInstruction ?? string.Empty,
                     ["messages"] = msgList
@@ -1102,6 +1112,7 @@ namespace GhCopilot.Core.Llm
                     }
                 }
 
+                var effortProfile = ResolveEffortProfile(normalizedModelId, HasRecentToolError(messages));
                 var payload = new Dictionary<string, object>
                 {
                     ["model"] = normalizedModelId,
@@ -1110,8 +1121,13 @@ namespace GhCopilot.Core.Llm
                 };
                 bool isOpenAiReasoning = normalizedModelId.StartsWith("o1", StringComparison.OrdinalIgnoreCase) ||
                                          normalizedModelId.StartsWith("o3", StringComparison.OrdinalIgnoreCase) ||
-                                         normalizedModelId.StartsWith("o4", StringComparison.OrdinalIgnoreCase);
-                payload[isOpenAiReasoning ? "max_completion_tokens" : "max_tokens"] = 8192;
+                                         normalizedModelId.StartsWith("o4", StringComparison.OrdinalIgnoreCase) ||
+                                         normalizedModelId.StartsWith("gpt-5", StringComparison.OrdinalIgnoreCase);
+                payload[isOpenAiReasoning ? "max_completion_tokens" : "max_tokens"] = effortProfile.ToolMaxOutputTokens;
+                if (isOpenAiReasoning)
+                {
+                    payload["reasoning_effort"] = effortProfile.OpenAiReasoningEffort;
+                }
 
                 if (tools != null && tools.Count > 0)
                 {
@@ -1264,12 +1280,18 @@ namespace GhCopilot.Core.Llm
                 return await SendOpenAiAsync(cleanKey, modelId, augmentedSystem, userPrompt, temperature: 0.1, jsonMode: true, timeout, customEndpointUrl, cancellationToken, imageBase64Png).ConfigureAwait(false);
             }
 
-            object generationConfig = new
+            var effortProfile = ResolveEffortProfile(modelId);
+            var generationConfig = new Dictionary<string, object>
             {
-                temperature = 0.1,
-                responseMimeType = "application/json",
-                responseJsonSchema
+                ["temperature"] = 0.1,
+                ["maxOutputTokens"] = effortProfile.GraphMaxOutputTokens,
+                ["responseMimeType"] = "application/json",
+                ["responseJsonSchema"] = responseJsonSchema
             };
+            if (SupportsGeminiThinkingBudget(modelId))
+            {
+                generationConfig["thinkingConfig"] = new { thinkingBudget = effortProfile.GeminiThinkingBudget };
+            }
 
             try
             {
@@ -1387,15 +1409,29 @@ namespace GhCopilot.Core.Llm
             };
 
             string requestJson = JsonSerializer.Serialize(payload);
-            using var request = new HttpRequestMessage(HttpMethod.Post, url)
-            {
-                Content = new StringContent(requestJson, Encoding.UTF8, "application/json")
-            };
-            request.Headers.Add("x-goog-api-key", apiKey.Trim());
-
             TimeSpan effectiveTimeout = timeout ?? TimeSpan.FromSeconds(Settings.AppSettings.DefaultRequestTimeoutSeconds);
-            string responseBody = await SendAndReadBodyAsync(request, apiKey, effectiveTimeout, cancellationToken)
-                .ConfigureAwait(false);
+            string responseBody;
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(requestJson, Encoding.UTF8, "application/json")
+                };
+                request.Headers.Add("x-goog-api-key", apiKey.Trim());
+                responseBody = await SendAndReadBodyAsync(request, apiKey, effectiveTimeout, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (LlmApiException apiEx) when (apiEx.StatusCode == HttpStatusCode.BadRequest && !IsSchemaFieldError(apiEx.Message) && requestJson.IndexOf("\"thinkingConfig\"", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                string fallbackJson = StripThinkingConfigFromJson(requestJson);
+                using var fallbackRequest = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(fallbackJson, Encoding.UTF8, "application/json")
+                };
+                fallbackRequest.Headers.Add("x-goog-api-key", apiKey.Trim());
+                responseBody = await SendAndReadBodyAsync(fallbackRequest, apiKey, effectiveTimeout, cancellationToken)
+                    .ConfigureAwait(false);
+            }
 
             return ExtractGeminiCandidateTextAndUsage(responseBody, apiKey, stripCodeFences);
         }
@@ -2101,9 +2137,8 @@ namespace GhCopilot.Core.Llm
                    m.StartsWith("gemini-4", StringComparison.Ordinal);
         }
 
-        private static int ComputeAdaptiveThinkingBudget(string normalizedModelId, IReadOnlyList<LlmToolTurnMessage>? messages)
+        private static bool HasRecentToolError(IReadOnlyList<LlmToolTurnMessage>? messages)
         {
-            bool hasRecentError = false;
             if (messages != null && messages.Count > 0)
             {
                 LlmToolTurnMessage last = messages[messages.Count - 1];
@@ -2111,14 +2146,55 @@ namespace GhCopilot.Core.Llm
                 {
                     foreach (LlmToolResult tr in last.ToolResults)
                     {
-                        if (tr != null && tr.IsError) { hasRecentError = true; break; }
+                        if (tr != null && tr.IsError) return true;
                     }
                 }
             }
+            return false;
+        }
+
+        public static (string Effort, int GeminiThinkingBudget, int ToolMaxOutputTokens, int GraphMaxOutputTokens, string OpenAiReasoningEffort) ResolveEffortProfile(
+            string? normalizedModelId,
+            bool hasRecentError = false,
+            string? explicitEffort = null)
+        {
+            string effort = !string.IsNullOrWhiteSpace(explicitEffort)
+                ? Settings.AppSettings.NormalizeReasoningEffort(explicitEffort)
+                : Settings.AppSettings.Load().GetEffortForModel(normalizedModelId);
 
             string lower = (normalizedModelId ?? string.Empty).ToLowerInvariant();
-            bool isHeavyModel = lower.Contains("pro") || lower.Contains("carbon") || lower.Contains("neon") || lower.Contains("ultra");
-            return (hasRecentError || isHeavyModel) ? 2560 : 1024;
+            bool isFlashOrLite = lower.Contains("flash") || lower.Contains("lite") || lower.Contains("hydrogen");
+            bool isHeavyModel = lower.Contains("pro") || lower.Contains("carbon") || lower.Contains("neon") || lower.Contains("argon") || lower.Contains("ultra");
+
+            switch (effort)
+            {
+                case "low":
+                    return (
+                        Effort: "low",
+                        GeminiThinkingBudget: hasRecentError ? 512 : (isFlashOrLite ? 0 : 256),
+                        ToolMaxOutputTokens: 2048,
+                        GraphMaxOutputTokens: 4096,
+                        OpenAiReasoningEffort: "low");
+                case "high":
+                    return (
+                        Effort: "high",
+                        GeminiThinkingBudget: 4096,
+                        ToolMaxOutputTokens: 8192,
+                        GraphMaxOutputTokens: 8192,
+                        OpenAiReasoningEffort: "high");
+                default:
+                    return (
+                        Effort: "medium",
+                        GeminiThinkingBudget: hasRecentError ? 2048 : (isHeavyModel ? 1536 : 1024),
+                        ToolMaxOutputTokens: 4096,
+                        GraphMaxOutputTokens: 6144,
+                        OpenAiReasoningEffort: "medium");
+            }
+        }
+
+        private static int ComputeAdaptiveThinkingBudget(string normalizedModelId, IReadOnlyList<LlmToolTurnMessage>? messages)
+        {
+            return ResolveEffortProfile(normalizedModelId, HasRecentToolError(messages)).GeminiThinkingBudget;
         }
 
         private static string StripThinkingConfigFromJson(string requestJson)

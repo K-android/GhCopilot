@@ -13,6 +13,7 @@ namespace GhCopilot.Core.Settings
     {
         public const string DefaultProvider = "Gemini";
         public const string DefaultModelId = "gemini-2.5-flash";
+        public const string DefaultReasoningEffort = "medium";
         public const int DefaultRequestTimeoutSeconds = 180;
         public const int DefaultRetrievalMaxItems = 90;
         public const int MinRetrievalMaxItems = 10;
@@ -34,6 +35,63 @@ namespace GhCopilot.Core.Settings
 
         [JsonPropertyName("modelId")]
         public string ModelId { get; set; } = DefaultModelId;
+
+        [JsonPropertyName("reasoningEffort")]
+        public string ReasoningEffort { get; set; } = DefaultReasoningEffort;
+
+        [JsonPropertyName("modelReasoningEfforts")]
+        public System.Collections.Generic.Dictionary<string, string> ModelReasoningEfforts { get; set; } =
+            new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public static string NormalizeReasoningEffort(string? effort)
+        {
+            if (string.IsNullOrWhiteSpace(effort))
+            {
+                return DefaultReasoningEffort;
+            }
+
+            switch (effort!.Trim().ToLowerInvariant())
+            {
+                case "low":
+                case "l":
+                case "minimal":
+                case "budget":
+                    return "low";
+                case "high":
+                case "h":
+                case "max":
+                    return "high";
+                default:
+                    return DefaultReasoningEffort;
+            }
+        }
+
+        public string GetEffortForModel(string? modelId)
+        {
+            if (!string.IsNullOrWhiteSpace(modelId) &&
+                ModelReasoningEfforts != null &&
+                ModelReasoningEfforts.TryGetValue(modelId!.Trim(), out string? saved) &&
+                !string.IsNullOrWhiteSpace(saved))
+            {
+                return NormalizeReasoningEffort(saved);
+            }
+
+            return NormalizeReasoningEffort(ReasoningEffort);
+        }
+
+        public void SetEffortForModel(string? modelId, string? effort)
+        {
+            string norm = NormalizeReasoningEffort(effort);
+            ReasoningEffort = norm;
+            if (ModelReasoningEfforts == null)
+            {
+                ModelReasoningEfforts = new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            }
+            if (!string.IsNullOrWhiteSpace(modelId))
+            {
+                ModelReasoningEfforts[modelId!.Trim()] = norm;
+            }
+        }
 
         [JsonPropertyName("customEndpointUrl")]
         public string CustomEndpointUrl { get; set; } = string.Empty;
@@ -135,6 +193,20 @@ namespace GhCopilot.Core.Settings
             {
                 loaded.ModelId = DefaultModelId;
             }
+
+            loaded.ReasoningEffort = NormalizeReasoningEffort(loaded.ReasoningEffort);
+            var normalizedMap = new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (loaded.ModelReasoningEfforts != null)
+            {
+                foreach (var kv in loaded.ModelReasoningEfforts)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key))
+                    {
+                        normalizedMap[kv.Key.Trim()] = NormalizeReasoningEffort(kv.Value);
+                    }
+                }
+            }
+            loaded.ModelReasoningEfforts = normalizedMap;
 
             if (loaded.RequestTimeoutSeconds <= 45)
             {

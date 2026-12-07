@@ -109,5 +109,44 @@ namespace GhCopilot.Tests
                 try { Directory.Delete(tmpDir, true); } catch { }
             }
         }
+
+        [Fact]
+        public void PerModelEffort_PersistsSeparatelyAndControlsTokenBudgets()
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "ghcopilot-effort-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            string settingsPath = Path.Combine(tmpDir, "settings.json");
+
+            try
+            {
+                var settings = new AppSettings();
+                settings.SetEffortForModel("gemini-4-hydrogen", "low");
+                settings.SetEffortForModel("gemini-4-neon", "medium");
+                settings.SetEffortForModel("gemini-4-carbon", "high");
+                settings.Save(settingsPath);
+
+                AppSettings reloaded = AppSettings.Load(settingsPath);
+                Assert.Equal("low", reloaded.GetEffortForModel("gemini-4-hydrogen"));
+                Assert.Equal("medium", reloaded.GetEffortForModel("gemini-4-neon"));
+                Assert.Equal("high", reloaded.GetEffortForModel("gemini-4-carbon"));
+
+                var lowProfile = GhCopilot.Core.Llm.LlmClient.ResolveEffortProfile("gemini-4-hydrogen", hasRecentError: false, explicitEffort: "low");
+                var medProfile = GhCopilot.Core.Llm.LlmClient.ResolveEffortProfile("gemini-4-neon", hasRecentError: false, explicitEffort: "medium");
+                var highProfile = GhCopilot.Core.Llm.LlmClient.ResolveEffortProfile("gemini-4-carbon", hasRecentError: false, explicitEffort: "high");
+
+                Assert.Equal(0, lowProfile.GeminiThinkingBudget);
+                Assert.Equal(2048, lowProfile.ToolMaxOutputTokens);
+                Assert.True(medProfile.GeminiThinkingBudget > lowProfile.GeminiThinkingBudget);
+                Assert.Equal(4096, medProfile.ToolMaxOutputTokens);
+                Assert.Equal(4096, highProfile.GeminiThinkingBudget);
+                Assert.Equal(8192, highProfile.ToolMaxOutputTokens);
+                Assert.Equal("low", lowProfile.OpenAiReasoningEffort);
+                Assert.Equal("high", highProfile.OpenAiReasoningEffort);
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
     }
 }
