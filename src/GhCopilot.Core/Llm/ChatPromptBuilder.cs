@@ -179,12 +179,13 @@ namespace GhCopilot.Core.Llm
 
         public static bool IsApprovalOrBuildConfirmation(string? prompt)
         {
-            if (string.IsNullOrWhiteSpace(prompt))
+            string userOnly = RhinoPromptBuilder.ExtractUserIntentText(prompt);
+            if (string.IsNullOrWhiteSpace(userOnly))
             {
                 return false;
             }
 
-            string normalized = prompt!.Trim().TrimEnd('.', '?', '!', ',', '~', ' ');
+            string normalized = userOnly.Trim().TrimEnd('.', '?', '!', ',', '~', ' ');
             if (string.IsNullOrWhiteSpace(normalized))
             {
                 return false;
@@ -195,22 +196,25 @@ namespace GhCopilot.Core.Llm
 
         public static bool IsFollowUpAlterationPrompt(string? prompt)
         {
-            return !string.IsNullOrWhiteSpace(prompt) && FollowUpAlterationRegex.IsMatch(prompt!);
+            string userOnly = RhinoPromptBuilder.ExtractUserIntentText(prompt);
+            return !string.IsNullOrWhiteSpace(userOnly) && FollowUpAlterationRegex.IsMatch(userOnly);
         }
 
         public static bool ExplicitlyRequestsViewportVision(string? prompt)
         {
-            return !string.IsNullOrWhiteSpace(prompt) && ExplicitViewportVisionRegex.IsMatch(prompt!);
+            string userOnly = RhinoPromptBuilder.ExtractUserIntentText(prompt);
+            return !string.IsNullOrWhiteSpace(userOnly) && ExplicitViewportVisionRegex.IsMatch(userOnly);
         }
 
         public static bool IsSimpleSingleRhinoOpPrompt(string? prompt)
         {
-            if (string.IsNullOrWhiteSpace(prompt))
+            string userOnly = RhinoPromptBuilder.ExtractUserIntentText(prompt);
+            if (string.IsNullOrWhiteSpace(userOnly))
             {
                 return false;
             }
 
-            string trimmed = prompt!.Trim();
+            string trimmed = userOnly.Trim();
             int words = trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
             if (words > 24)
             {
@@ -279,21 +283,27 @@ namespace GhCopilot.Core.Llm
             bool matchesKnownCompanyCluster = false,
             bool isSingleDirectRhinoOp = false)
         {
-            if (!planFirstEnabled || string.IsNullOrWhiteSpace(prompt))
+            string userOnly = RhinoPromptBuilder.ExtractUserIntentText(prompt);
+            if (!planFirstEnabled || string.IsNullOrWhiteSpace(userOnly))
             {
                 return false;
             }
 
             if (session is null) throw new ArgumentNullException(nameof(session));
 
-            if (IsApprovalOrBuildConfirmation(prompt))
+            if (IsApprovalOrBuildConfirmation(userOnly))
             {
                 return false;
             }
 
-            if (IsConversationalOnlyPrompt(prompt))
+            if (IsConversationalOnlyPrompt(userOnly))
             {
                 return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(session.PendingPlanSummary))
+            {
+                return true;
             }
 
             if (forcePlanFirstAlways)
@@ -303,13 +313,13 @@ namespace GhCopilot.Core.Llm
 
             if (session.HasBuiltInCurrentSession &&
                 string.IsNullOrWhiteSpace(session.PendingPlanSummary) &&
-                IsFollowUpAlterationPrompt(prompt))
+                IsFollowUpAlterationPrompt(userOnly))
             {
                 return false;
             }
 
-            int words = prompt!.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
-            if (words <= 20 && DirectInputWidgetPlacementRegex.IsMatch(prompt))
+            int words = userOnly.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
+            if (words <= 20 && DirectInputWidgetPlacementRegex.IsMatch(userOnly))
             {
                 return false;
             }
@@ -519,17 +529,18 @@ namespace GhCopilot.Core.Llm
 
         public static bool IsConversationalOnlyPrompt(string? prompt)
         {
-            if (string.IsNullOrWhiteSpace(prompt))
+            string userOnly = RhinoPromptBuilder.ExtractUserIntentText(prompt);
+            if (string.IsNullOrWhiteSpace(userOnly))
             {
                 return false;
             }
 
-            if (IsAdvisoryHowToPrompt(prompt))
+            if (IsAdvisoryHowToPrompt(userOnly))
             {
                 return true;
             }
 
-            string normalized = prompt!.Trim().TrimEnd('.', '?', '!', ',', '~', ' ');
+            string normalized = userOnly.Trim().TrimEnd('.', '?', '!', ',', '~', ' ');
             if (string.IsNullOrWhiteSpace(normalized))
             {
                 return false;

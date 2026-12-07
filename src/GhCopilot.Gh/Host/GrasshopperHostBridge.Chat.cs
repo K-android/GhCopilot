@@ -562,8 +562,11 @@ namespace GhCopilot.Gh.Host
                 result.Explanation = explanation
                     + (string.IsNullOrWhiteSpace(extraNotes) ? string.Empty : "\n\n" + extraNotes)
                     + (repairNotes.Count > 0 ? "\n" + string.Join("\n", repairNotes) : "");
-                result.StatusLine = $"Preview ready on canvas; Accept, Reject, or text a follow-up edit. Auto-repair attempts: {repairs}/3.";
-                if (state.MissingInputs.Count > 0 || state.InvalidInputs.Count > 0) result.Explanation += "\n" + InputResponse(state).StatusLine;
+                int unresolvedInputCount = state.MissingInputs.Count + state.InvalidInputs.Count;
+                result.StatusLine = unresolvedInputCount > 0
+                    ? $"Draft placed on canvas, but preview is incomplete ({unresolvedInputCount} missing/invalid input(s) — assign Rhino geometry or switch to Direct Rhino 3D). Auto-repair attempts: {repairs}/3."
+                    : $"Preview ready on canvas; Accept, Reject, or text a follow-up edit. Auto-repair attempts: {repairs}/3.";
+                if (unresolvedInputCount > 0) result.Explanation += "\n" + InputResponse(state).StatusLine;
                 if (repairs == 3 && state.RuntimeMessages.Any(m => m.StartsWith("[Error]", StringComparison.Ordinal)))
                     result.Explanation += "\nStopped after 3 repair attempts. Remaining errors are shown below.";
                 return FinishChat(user, result);

@@ -921,6 +921,34 @@ namespace GhCopilot.Tests
         }
 
         [Fact]
+        public void PlanRefinement_DoesNotTriggerFalseApprovalFromHistory_AndRoutesSelectionApplyToRhinoDirect()
+        {
+            string promptWithHistory =
+                "BRO THE COLUM DIAMETER IS 650\n\n" +
+                "[RECENT CONVERSATION HISTORY — HONOR USER'S PRIOR CHOICES]:\n" +
+                "Assistant: Reply with your answers (or any tweaks), or click ✓ Approve & Build / reply \"build it\" once we're aligned!";
+
+            Assert.False(ChatPromptBuilder.IsApprovalOrBuildConfirmation(promptWithHistory));
+
+            var session = new ChatSession
+            {
+                PendingPlanSummary = "1. Reference Scene Geometry... Column 780x780mm -> bring down to foundation surface."
+            };
+            Assert.True(ChatPromptBuilder.ShouldPlanBeforeBuilding(
+                promptWithHistory,
+                session,
+                planFirstEnabled: true));
+
+            Assert.Equal(
+                CopilotWorkMode.RhinoDirect,
+                RhinoPromptBuilder.ResolveEffectiveMode(
+                    CopilotWorkMode.Auto,
+                    "OK ALLSELECTED PLEASE APPLY",
+                    isGrasshopperOpen: true,
+                    useRhinoSelection: false));
+        }
+
+        [Fact]
         public void MantisLiveProgressWriter_WritesThoughtPlanAndStageJsonAtomically()
         {
             string tempFile = Path.Combine(Path.GetTempPath(), "mantis_prog_" + Guid.NewGuid().ToString("N") + ".json");

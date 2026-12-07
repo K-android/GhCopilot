@@ -42,7 +42,7 @@ namespace GhCopilot.Core.Llm
         }
 
         private static readonly Regex RhinoDirectIntentRegex = new Regex(
-            @"\b(?:display\s*mode|shaded|rendered|wireframe|ghosted|arctic|raytraced|monochrome|zoom\s*(?:extents|selected|all)|camera|viewport|perspective\s*view|top\s*view|front\s*view|right\s*view|left\s*view|layer|layers|hide|unhide|show\s*(?:all|hidden|layer)|select\s*(?:all|curves|breps|meshes|points|objects|layer)|rename|color|colour|paint|without\s+grasshopper|directly\s+in\s+rhino|in\s+rhino\s+directly|in\s+(?:this\s+|the\s+)?rhino(?:\s+viewport)?|rhino\s+viewport|(?:generate|build|create|model|make|run|do)\s+(?:it\s+)?directly|rhino\s+directly|direct\s+rhino|rhino\s+3d)\b",
+            @"\b(?:display\s*mode|shaded|rendered|wireframe|ghosted|arctic|raytraced|monochrome|zoom\s*(?:extents|selected|all)|camera|viewport|perspective\s*view|top\s*view|front\s*view|right\s*view|left\s*view|layer|layers|hide|unhide|show\s*(?:all|hidden|layer)|select\s*(?:all|curves|breps|meshes|points|objects|layer)|rename|color|colour|paint|without\s+grasshopper|directly\s+in\s+rhino|directly\s+(?:on|to)\s+(?:the\s+)?rhino(?:\s+model)?|in\s+rhino\s+directly|in\s+(?:this\s+|the\s+)?rhino(?:\s+viewport)?|rhino\s+viewport|(?:generate|build|create|model|make|run|do|apply)\s+(?:it\s+)?directly|rhino\s+directly|direct\s+rhino|rhino\s+3d|(?:all\s*selected|selected|selection)\s+(?:please\s+)?apply)\b",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex CreationOrModelingVerbRegex = new Regex(
@@ -63,6 +63,7 @@ namespace GhCopilot.Core.Llm
 
         private static readonly string[] MetadataBlockMarkers =
         {
+            "[RECENT CONVERSATION HISTORY",
             "[PROVEN RHINO/GH KNOWLEDGE SKILLS",
             "[CURATED RHINO/GH RECIPES",
             "[PROJECT CONTEXT",
