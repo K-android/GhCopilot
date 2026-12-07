@@ -545,6 +545,36 @@ namespace GhCopilot.Rhino.Host
 
                 if (!snapshot.HasActiveDocument)
                 {
+                    if (learnMode ||
+                        trimmed.EndsWith("?", StringComparison.Ordinal) ||
+                        System.Text.RegularExpressions.Regex.IsMatch(trimmed, @"^(?:what|why|how|when|where|which|who|shld|should|can|could|would|explain|help|tell\s+me)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                    {
+                        string noDocSystem = RhinoPromptBuilder.BuildConversationalSystem() +
+                            "\nNOTE: No `.3dm` Rhino document is currently open. Answer the user's question directly and mention opening/creating a `.3dm` document if live geometry edits are needed.";
+                        string noDocPayload = RhinoPromptBuilder.BuildPayload(Session, snapshot, trimmed, lastCreated);
+                        LlmCallResult noDocCall = await _llmClient.GenerateTextWithUsageAsync(
+                            apiKey!,
+                            settings.ModelId,
+                            noDocSystem,
+                            noDocPayload,
+                            TimeSpan.FromSeconds(settings.RequestTimeoutSeconds),
+                            cancellationToken,
+                            settings.Provider,
+                            endpoint,
+                            attachedImageBase64).ConfigureAwait(false);
+
+                        return FinishTurn(userText, new CopilotGenerationResponse
+                        {
+                            IsSuccess = true,
+                            StatusLine = "Replied directly (no active .3dm document open).",
+                            Explanation = noDocCall.Text,
+                            PromptTokens = noDocCall.Usage.PromptTokens,
+                            ResponseTokens = noDocCall.Usage.ResponseTokens,
+                            DurationMs = noDocCall.Usage.DurationMs,
+                            ModelId = noDocCall.Usage.ModelId,
+                            Provider = noDocCall.Usage.Provider
+                        });
+                    }
                     return FailureResponse("No active Rhino document is open.");
                 }
 
