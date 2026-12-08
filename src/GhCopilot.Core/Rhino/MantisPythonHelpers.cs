@@ -295,6 +295,229 @@ class _MantisHelpers(object):
             return False
         return bool(doc.Objects.Replace(obj.Id, new_brep))
 
+    def _unitize(self, v, fallback):
+        vec = rg.Vector3d(v.X, v.Y, v.Z)
+        if not vec.IsValid or vec.Length < 1e-9:
+            return rg.Vector3d(fallback.X, fallback.Y, fallback.Z)
+        vec.Unitize()
+        return vec
+
+    def extract_centerline(self, brep_or_mesh, sample_count=32):
+        if brep_or_mesh is None:
+            return None
+        b = brep_or_mesh if isinstance(brep_or_mesh, rg.Brep) else (brep_or_mesh.ToBrep() if hasattr(brep_or_mesh, 'ToBrep') else None)
+        if b is None:
+            return None
+        t = max(doc.ModelAbsoluteTolerance, 1e-3)
+        n = max(8, int(sample_count))
+        bb = b.GetBoundingBox(True)
+        # 1) Try paired longest continuous edges (common for extruded / swept ribbon or snake Breps)
+        best_mid = None
+        edge_crvs = []
+        try:
+            raw_edges = [e.DuplicateCurve() for e in b.Edges if e is not None]
+            joined = rg.Curve.JoinCurves(raw_edges, t * 4.0) if raw_edges else None
+            if joined:
+                edge_crvs = sorted(list(joined), key=lambda c: c.GetLength(), reverse=True)
+        except Exception:
+            edge_crvs = []
+        if len(edge_crvs) >= 2:
+            c0 = edge_crvs[0]
+            c1 = None
+            l0 = c0.GetLength()
+            for cand in edge_crvs[1:]:
+                if l0 > 1e-6 and cand.GetLength() >= l0 * 0.55:
+                    c1 = cand
+                    break
+            if c1 is not None:
+                try:
+                    if c0.PointAtStart.DistanceTo(c1.PointAtStart) > c0.PointAtStart.DistanceTo(c1.PointAtEnd):
+                        c1 = c1.DuplicateCurve()
+                        c1.Reverse()
+                    c0.Domain = rg.Interval(0.0, 1.0)
+                    c1.Domain = rg.Interval(0.0, 1.0)
+                    pts = []
+                    for i in range(n + 1):
+                        u = float(i) / float(n)
+                        p = (c0.PointAt(u) + c1.PointAt(u)) * 0.5
+                        pts.append(p)
+                    if len(pts) >= 2:
+                        best_mid = rg.Curve.CreateInterpolatedCurve(pts, 3)
+                except Exception:
+                    best_mid = None
+        if best_mid is not None and best_mid.IsValid:
+            return best_mid
+        if len(edge_crvs) >= 1 and edge_crvs[0].IsValid:
+            return edge_crvs[0]
+        # 2) Fallback along primary bounding-box axis section centroids
+        if bb.IsValid:
+            dx = bb.Max.X - bb.Min.X
+            dy = bb.Max.Y - bb.Min.Y
+            dz = bb.Max.Z - bb.Min.Z
+            pts = []
+            if dx >= dy and dx >= dz:
+                for i in range(n + 1):
+                    x = bb.Min.X + (dx * i / float(n))
+                    pl = rg.Plane(rg.Point3d(x, bb.Center.Y, bb.Center.Z), rg.Vector3d.XAxis)
+                    rc, crvs, _pts = rg.Intersect.Intersection.BrepPlane(b, pl, t)
+                    if rc and crvs and len(crvs) > 0:
+                        amp = rg.AreaMassProperties.Compute(crvs)
+                        if amp is not None:
+                            pts.append(amp.Centroid)
+            elif dy >= dx and dy >= dz:
+                for i in range(n + 1):
+                    y = bb.Min.Y + (dy * i / float(n))
+                    pl = rg.Plane(rg.Point3d(bb.Center.X, y, bb.Center.Z), rg.Vector3d.YAxis)
+                    rc, crvs, _pts = rg.Intersect.Intersection.BrepPlane(b, pl, t)
+                    if rc and crvs and len(crvs) > 0:
+                        amp = rg.AreaMassProperties.Compute(crvs)
+                        if amp is not None:
+                            pts.append(amp.Centroid)
+            if len(pts) >= 2:
+                return rg.Curve.CreateInterpolatedCurve(pts, 3)
+        return None
+
+    def frames_along(self, curve, count=None, spacing=None, surface=None, up_hint=None):
+        if curve is None:
+            return []
+        total_len = curve.GetLength()
+        if total_len <= 1e-6:
+            return []
+        if count is not None and int(count) >= 2:
+            ts = list(curve.DivideByCount(int(count) - 1, True) or [])
+        elif spacing is not None and float(spacing) > 1e-6:
+            ts = list(curve.DivideByLength(float(spacing), True) or [])
+        else:
+            ts = list(curve.DivideByCount(10, True) or [])
+        if not ts:
+            ts = [curve.Domain.Min, curve.Domain.Max]
+        hint = self._unitize(up_hint if up_hint is not None else rg.Vector3d.ZAxis, rg.Vector3d.ZAxis)
+        frames = []
+        # Parallel-transport (rotation-minimizing) reference frame so S-curves never flip
+        t0 = self._unitize(curve.TangentAt(ts[0]), rg.Vector3d.XAxis)
+        prev_z = rg.Vector3d(hint.X, hint.Y, hint.Z)
+        if abs(rg.Vector3d.Multiply(prev_z, t0)) > 0.98:
+            prev_z = rg.Vector3d.YAxis
+        prev_z = self._unitize(prev_z - (rg.Vector3d.Multiply(prev_z, t0) * t0), rg.Vector3d.ZAxis)
+        host_brep = surface if isinstance(surface, rg.Brep) else (surface.ToBrep() if surface is not None and hasattr(surface, 'ToBrep') else None)
+
+        for idx, tval in enumerate(ts):
+            pt = curve.PointAt(tval)
+            tang = self._unitize(curve.TangentAt(tval), t0)
+            if idx == 0:
+                z_axis = prev_z
+            else:
+                z_proj = prev_z - (rg.Vector3d.Multiply(prev_z, tang) * tang)
+                z_axis = self._unitize(z_proj, prev_z)
+            prev_z = z_axis
+            if host_brep is not None:
+                try:
+                    rc, cp, ci, u, v, nvec = host_brep.ClosestPoint(pt, 0.0)
+                    if rc and nvec.IsValid and nvec.Length > 1e-6:
+                        nvec.Unitize()
+                        if nvec.Z < 0 and hint.Z > 0.5:
+                            nvec = -nvec
+                        pt = cp
+                        z_axis = nvec
+                        tang = self._unitize(tang - (rg.Vector3d.Multiply(tang, z_axis) * z_axis), tang)
+                except Exception:
+                    pass
+            x_axis = self._unitize(tang, rg.Vector3d.XAxis)
+            y_axis = self._unitize(rg.Vector3d.CrossProduct(z_axis, x_axis), rg.Vector3d.YAxis)
+            z_axis = self._unitize(rg.Vector3d.CrossProduct(x_axis, y_axis), z_axis)
+            sub_len = curve.GetLength(rg.Interval(curve.Domain.Min, tval)) if tval > curve.Domain.Min else 0.0
+            frames.append({
+                'index': idx,
+                'origin': pt,
+                'x_axis': x_axis,
+                'y_axis': y_axis,
+                'z_axis': z_axis,
+                'tangent': x_axis,
+                'normal': z_axis,
+                'binormal': y_axis,
+                't': float(tval),
+                'arc_length_mm': round(float(sub_len), 3)
+            })
+        return frames
+
+    def object_anchor(self, brep, mode='base'):
+        if brep is None:
+            return None
+        b = brep if isinstance(brep, rg.Brep) else (brep.ToBrep() if hasattr(brep, 'ToBrep') else None)
+        if b is None:
+            return None
+        bb = b.GetBoundingBox(True)
+        if not bb.IsValid:
+            return None
+        m = str(mode or 'base').strip().lower()
+        vmp = rg.VolumeMassProperties.Compute(b)
+        cent = vmp.Centroid if vmp is not None else bb.Center
+        if m in ('centroid', 'center'):
+            anchor = cent
+        elif m == 'top':
+            anchor = rg.Point3d(bb.Center.X, bb.Center.Y, bb.Max.Z)
+        else:
+            anchor = rg.Point3d(bb.Center.X, bb.Center.Y, bb.Min.Z)
+        offset = bb.Center - anchor
+        return {
+            'anchor_point': anchor,
+            'centroid': cent,
+            'bbox_center': bb.Center,
+            'anchor_offset': offset,
+            'dx': round(abs(bb.Max.X - bb.Min.X), 3),
+            'dy': round(abs(bb.Max.Y - bb.Min.Y), 3),
+            'dz': round(abs(bb.Max.Z - bb.Min.Z), 3)
+        }
+
+    def export_array_manifest(self, out_path, element_brep, frames, layer_name='Bridge::Array', category='Generic Model', anchor_mode='base', seat_depth_mm=0.0, sat_path=''):
+        import json, os
+        anc = self.object_anchor(element_brep, anchor_mode) if element_brep is not None else None
+        dx = anc['dx'] if anc else 200.0
+        dy = anc['dy'] if anc else 200.0
+        dz = anc['dz'] if anc else 500.0
+        off = anc['anchor_offset'] if anc else rg.Vector3d.Zero
+        items = []
+        for f in (frames or []):
+            o = f['origin']
+            xa, ya, za = f['x_axis'], f['y_axis'], f['z_axis']
+            seat = float(seat_depth_mm or 0.0)
+            placed_pt = o + za * (-seat)
+            f_idx = int(f['index'])
+            items.append({
+                'rhinoGuid': 'frame_' + str(f_idx),
+                'bimSyncId': 'array_' + str(f_idx),
+                'layerFullPath': layer_name,
+                'layerName': layer_name.split('::')[-1],
+                'objectName': str(category) + '_' + str(f_idx + 1),
+                'objectType': 'Brep',
+                'geometryPrimitiveType': 'Repetitive',
+                'isClosed': True,
+                'repetitionSignature': 'ArrayElement_%dx%dx%d' % (int(round(dx)), int(round(dy)), int(round(dz))),
+                'repetitionCount': len(frames),
+                'dx': dx,
+                'dy': dy,
+                'dz': dz,
+                'centroid': [round(placed_pt.X, 4), round(placed_pt.Y, 4), round(placed_pt.Z, 4)],
+                'xAxis': [round(xa.X, 6), round(xa.Y, 6), round(xa.Z, 6)],
+                'yAxis': [round(ya.X, 6), round(ya.Y, 6), round(ya.Z, 6)],
+                'zAxis': [round(za.X, 6), round(za.Y, 6), round(za.Z, 6)],
+                'anchorOffsetMm': [round(off.X, 4), round(off.Y, 4), round(off.Z, 4)],
+                'seatDepthMm': seat,
+                'hostSurfaceNormal': [round(za.X, 6), round(za.Y, 6), round(za.Z, 6)],
+                'pathTangent': [round(xa.X, 6), round(xa.Y, 6), round(xa.Z, 6)],
+                'stationT': f.get('t', 0.0),
+                'stationArcLengthMm': f.get('arc_length_mm', 0.0),
+                'satFilePath': sat_path or '',
+                'userText': { 'BIM_Category': category, 'BIM_ArrayIndex': str(f['index']) }
+            })
+        payload = { 'sourceUnits': 'Millimeters', 'items': items }
+        d = os.path.dirname(out_path)
+        if d and not os.path.exists(d):
+            os.makedirs(d)
+        with open(out_path, 'w') as fp:
+            json.dump(payload, fp, indent=2)
+        return out_path
+
 mh = _MantisHelpers()
 ";
         }

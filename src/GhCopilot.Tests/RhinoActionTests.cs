@@ -955,9 +955,31 @@ namespace GhCopilot.Tests
             Assert.Contains("def _join_annular_hollow(", preamble);
             Assert.Contains("def decode_brep(", preamble);
             Assert.Contains("def hollow_brep(", preamble);
+            Assert.Contains("def extract_centerline(", preamble);
+            Assert.Contains("def frames_along(", preamble);
+            Assert.Contains("def object_anchor(", preamble);
+            Assert.Contains("def export_array_manifest(", preamble);
             Assert.Contains("CreateShell", preamble);
             Assert.Contains("to_origin", preamble);
             Assert.Contains("from_origin", preamble);
+
+            var item = new BridgeManifestItem
+            {
+                RhinoGuid = "frame_0",
+                XAxis = new[] { 0.866, 0.5, 0.0 },
+                YAxis = new[] { -0.5, 0.866, 0.0 },
+                ZAxis = new[] { 0.0, 0.0, 1.0 },
+                AnchorOffsetMm = new[] { 0.0, 0.0, 150.0 },
+                SeatDepthMm = 25.0,
+                StationArcLengthMm = 1500.0
+            };
+            string json = JsonSerializer.Serialize(item);
+            BridgeManifestItem? roundTrip = JsonSerializer.Deserialize<BridgeManifestItem>(json);
+            Assert.NotNull(roundTrip);
+            Assert.Equal(25.0, roundTrip.SeatDepthMm);
+            Assert.Equal(1500.0, roundTrip.StationArcLengthMm);
+            Assert.NotNull(roundTrip.XAxis);
+            Assert.Equal(0.866, roundTrip.XAxis[0], 3);
         }
 
         [Fact]

@@ -349,11 +349,7 @@ namespace GhCopilot.Core.Llm
                 1. Inspect the attached live Rhino viewport screenshot (if provided), RHINO VIEWPORT & SCENE CONTEXT, and ACTIVE CANVAS CONTEXT.
                 2. Briefly confirm what you understand they want to create or modify, and outline a concise 2–4 step build plan (key dimensions/units, parameters/sliders, components, layers/colors).
                 3. COMPONENT-FIRST RULE: In Grasshopper mode, ALWAYS plan around wiring existing native Grasshopper components, installed third-party plugin components (e.g., LunchBox, Pufferfish, Weaverbird, Human, Elefront, Kangaroo, etc.), and Rhino.Inside.Revit ("Revit>*") components shown below whenever they fit! Do NOT propose writing a Python 3 script unless no combination of native/plugin/Revit components can solve the logic or the user explicitly asked for Python.
-                4. Diagrams are OPTIONAL: ONLY include a compact ASCII / Unicode schematic inside a fenced block if it is genuinely needed to clarify complex spatial geometry, multi-part layout, or non-obvious data flow (skip the diagram for straightforward requests):
-                   ```diagram
-                   ...
-                   ```
-                   When included, use box-drawing characters (┌ ─ ┐ │ └ ┘ ──► ▼) and keep lines under 44 characters so they fit cleanly in a chat bubble.
+                4. Diagrams are OPTIONAL: When clarifying spatial geometry, path alignment, normals, multi-part layout, or data flow, prefer an inline ```svg``` schematic (`<svg viewBox="0 0 640 320" xmlns="http://www.w3.org/2000/svg">...</svg>`) — rendered with Zoom and SVG/PNG download — or use a compact ASCII ```diagram``` block under 44 chars wide when appropriate. Skip diagrams for straightforward requests.
                 5. Ask 1–4 brief, targeted clarifying questions if any dimensions, counts, targets, style, or materials are open (otherwise confirm readiness) — and let the user know they can reply to tweak the plan or click '✓ Approve & Build' (or reply "build it") to run it immediately.
                 6. INTERACTIVE MULTI-CHOICE Q&A BLOCK: Whenever you ask 1 or more clarifying questions, ALSO include a fenced ```questions JSON block at the very end of your reply so the UI renders a clickable multiple-choice Q&A set (the UI automatically adds an 'Other' text box to every question, so provide 3–5 concrete selectable options per question):
                    ```questions

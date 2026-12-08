@@ -164,6 +164,34 @@ namespace GhCopilot.Core.Rhino
         [JsonPropertyName("rotationAngleRad")]
         public double RotationAngleRad { get; set; }
 
+        // Full 3D Orientation Frame & Path/Surface Array Seating Metadata
+        [JsonPropertyName("xAxis")]
+        public double[]? XAxis { get; set; }
+
+        [JsonPropertyName("yAxis")]
+        public double[]? YAxis { get; set; }
+
+        [JsonPropertyName("zAxis")]
+        public double[]? ZAxis { get; set; }
+
+        [JsonPropertyName("anchorOffsetMm")]
+        public double[]? AnchorOffsetMm { get; set; }
+
+        [JsonPropertyName("seatDepthMm")]
+        public double SeatDepthMm { get; set; }
+
+        [JsonPropertyName("hostSurfaceNormal")]
+        public double[]? HostSurfaceNormal { get; set; }
+
+        [JsonPropertyName("pathTangent")]
+        public double[]? PathTangent { get; set; }
+
+        [JsonPropertyName("stationT")]
+        public double? StationT { get; set; }
+
+        [JsonPropertyName("stationArcLengthMm")]
+        public double? StationArcLengthMm { get; set; }
+
         [JsonPropertyName("satFilePath")]
         public string SatFilePath { get; set; } = string.Empty;
 
