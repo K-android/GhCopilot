@@ -1164,6 +1164,29 @@ namespace GhCopilot.Tests
         }
 
         [Fact]
+        public void LlmMessageCompactor_CacheSafeTriggerPreservesShortConversationPrefix()
+        {
+            string medJson = new string('y', 1800);
+            var msgs = new List<GhCopilot.Core.Llm.LlmToolTurnMessage>
+            {
+                new GhCopilot.Core.Llm.LlmToolTurnMessage { Role = "user", Text = "initial" },
+                new GhCopilot.Core.Llm.LlmToolTurnMessage { Role = "assistant", Text = "s1" },
+                new GhCopilot.Core.Llm.LlmToolTurnMessage
+                {
+                    Role = "tool",
+                    ToolResults = new List<GhCopilot.Core.Llm.LlmToolResult> { new GhCopilot.Core.Llm.LlmToolResult { ToolName = "t1", ResultJson = medJson } }
+                },
+                new GhCopilot.Core.Llm.LlmToolTurnMessage { Role = "assistant", Text = "s2" },
+                new GhCopilot.Core.Llm.LlmToolTurnMessage { Role = "tool", Text = "ok" },
+                new GhCopilot.Core.Llm.LlmToolTurnMessage { Role = "assistant", Text = "s3" },
+                new GhCopilot.Core.Llm.LlmToolTurnMessage { Role = "tool", Text = "done" }
+            };
+
+            GhCopilot.Core.Llm.LlmMessageCompactor.CompactInPlace(msgs, keepRecentMessages: 4, maxOldToolJsonChars: 300, compactTriggerChars: 24000);
+            Assert.Equal(1800, msgs[2].ToolResults[0].ResultJson.Length);
+        }
+
+        [Fact]
         public void LlmClient_ParseGeminiSseLines_StreamsTextAndCapturesFunctionCallAndUsage()
         {
             var deltas = new List<string>();

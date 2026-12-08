@@ -934,7 +934,7 @@ namespace GhCopilot.Rhino.Host
                 DateTime lastStreamFlushUtc = DateTime.MinValue;
                 try
                 {
-                    LlmMessageCompactor.CompactInPlace(messages);
+                    LlmMessageCompactor.CompactInPlace(messages, keepRecentMessages: 6, maxOldToolJsonChars: 900, compactTriggerChars: 24000);
                     turnResult = await _llmClient.GenerateToolTurnAsync(
                         apiKey,
                         settings.ModelId,

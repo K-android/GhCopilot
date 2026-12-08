@@ -33,6 +33,8 @@ namespace GhCopilot.Core.Llm
     {
         public int PromptTokens { get; set; }
         public int ResponseTokens { get; set; }
+        public int CacheReadTokens { get; set; }
+        public int CacheWriteTokens { get; set; }
         public long DurationMs { get; set; }
         public string Provider { get; set; } = string.Empty;
         public string ModelId { get; set; } = string.Empty;
@@ -836,7 +838,7 @@ namespace GhCopilot.Core.Llm
             string requestJson;
             try
             {
-                var msgList = new List<object>();
+                var rawMsgList = new List<(string Role, List<Dictionary<string, object>>? Blocks, string? PlainText)>();
                 if (messages != null)
                 {
                     foreach (LlmToolTurnMessage msg in messages)
@@ -844,40 +846,40 @@ namespace GhCopilot.Core.Llm
                         string role = (msg.Role ?? "user").Trim().ToLowerInvariant();
                         if (role == "assistant")
                         {
-                            var blocks = new List<object>();
+                            var blocks = new List<Dictionary<string, object>>();
                             if (!string.IsNullOrWhiteSpace(msg.Text))
                             {
-                                blocks.Add(new { type = "text", text = msg.Text });
+                                blocks.Add(new Dictionary<string, object> { ["type"] = "text", ["text"] = msg.Text });
                             }
                             if (msg.ToolCalls != null)
                             {
                                 foreach (LlmToolCall tc in msg.ToolCalls)
                                 {
-                                    blocks.Add(new
+                                    blocks.Add(new Dictionary<string, object>
                                     {
-                                        type = "tool_use",
-                                        id = tc.Id,
-                                        name = tc.Name,
-                                        input = CloneJsonObjectOrEmpty(tc.ArgumentsJson, tempDocs)
+                                        ["type"] = "tool_use",
+                                        ["id"] = tc.Id,
+                                        ["name"] = tc.Name,
+                                        ["input"] = CloneJsonObjectOrEmpty(tc.ArgumentsJson, tempDocs)
                                     });
                                 }
                             }
-                            if (blocks.Count == 0) blocks.Add(new { type = "text", text = string.Empty });
-                            msgList.Add(new { role = "assistant", content = blocks });
+                            if (blocks.Count == 0) blocks.Add(new Dictionary<string, object> { ["type"] = "text", ["text"] = string.Empty });
+                            rawMsgList.Add(("assistant", blocks, null));
                         }
                         else if (role == "tool")
                         {
-                            var blocks = new List<object>();
+                            var blocks = new List<Dictionary<string, object>>();
                             if (msg.ToolResults != null)
                             {
                                 foreach (LlmToolResult tr in msg.ToolResults)
                                 {
-                                    blocks.Add(new
+                                    blocks.Add(new Dictionary<string, object>
                                     {
-                                        type = "tool_result",
-                                        tool_use_id = tr.CallId,
-                                        content = tr.ResultJson ?? "{}",
-                                        is_error = tr.IsError
+                                        ["type"] = "tool_result",
+                                        ["tool_use_id"] = tr.CallId,
+                                        ["content"] = tr.ResultJson ?? "{}",
+                                        ["is_error"] = tr.IsError
                                     });
                                 }
                             }
@@ -885,20 +887,20 @@ namespace GhCopilot.Core.Llm
                             {
                                 if (!string.IsNullOrWhiteSpace(msg.Text))
                                 {
-                                    blocks.Add(new { type = "text", text = msg.Text });
+                                    blocks.Add(new Dictionary<string, object> { ["type"] = "text", ["text"] = msg.Text });
                                 }
-                                blocks.Add(new
+                                blocks.Add(new Dictionary<string, object>
                                 {
-                                    type = "image",
-                                    source = new
+                                    ["type"] = "image",
+                                    ["source"] = new Dictionary<string, object>
                                     {
-                                        type = "base64",
-                                        media_type = string.IsNullOrWhiteSpace(msg.ImageMimeType) ? "image/png" : msg.ImageMimeType!,
-                                        data = msg.ImageBase64!
+                                        ["type"] = "base64",
+                                        ["media_type"] = string.IsNullOrWhiteSpace(msg.ImageMimeType) ? "image/png" : msg.ImageMimeType!,
+                                        ["data"] = msg.ImageBase64!
                                     }
                                 });
                             }
-                            if (blocks.Count > 0) msgList.Add(new { role = "user", content = blocks });
+                            if (blocks.Count > 0) rawMsgList.Add(("user", blocks, null));
                         }
                         else
                         {
@@ -908,51 +910,105 @@ namespace GhCopilot.Core.Llm
                                 string blockType = string.Equals(mediaType, "application/pdf", StringComparison.OrdinalIgnoreCase)
                                     ? "document"
                                     : "image";
-                                var blocks = new object[]
+                                var blocks = new List<Dictionary<string, object>>
                                 {
-                                    new
+                                    new Dictionary<string, object>
                                     {
-                                        type = blockType,
-                                        source = new
+                                        ["type"] = blockType,
+                                        ["source"] = new Dictionary<string, object>
                                         {
-                                            type = "base64",
-                                            media_type = mediaType,
-                                            data = msg.ImageBase64!
+                                            ["type"] = "base64",
+                                            ["media_type"] = mediaType,
+                                            ["data"] = msg.ImageBase64!
                                         }
                                     },
-                                    new { type = "text", text = msg.Text ?? string.Empty }
+                                    new Dictionary<string, object> { ["type"] = "text", ["text"] = msg.Text ?? string.Empty }
                                 };
-                                msgList.Add(new { role = "user", content = blocks });
+                                rawMsgList.Add(("user", blocks, null));
                             }
                             else
                             {
-                                msgList.Add(new { role = "user", content = msg.Text ?? string.Empty });
+                                rawMsgList.Add(("user", null, msg.Text ?? string.Empty));
                             }
                         }
                     }
                 }
 
+                // Rolling prompt-cache breakpoint on the previous user/tool turn (saves up to 90% on multi-turn input tokens)
+                if (rawMsgList.Count >= 3)
+                {
+                    for (int i = rawMsgList.Count - 2; i >= 0; i--)
+                    {
+                        var entry = rawMsgList[i];
+                        if (!string.Equals(entry.Role, "user", StringComparison.Ordinal)) continue;
+                        if (entry.Blocks != null && entry.Blocks.Count > 0)
+                        {
+                            entry.Blocks[entry.Blocks.Count - 1]["cache_control"] = new Dictionary<string, object> { ["type"] = "ephemeral" };
+                        }
+                        else
+                        {
+                            rawMsgList[i] = ("user", new List<Dictionary<string, object>>
+                            {
+                                new Dictionary<string, object>
+                                {
+                                    ["type"] = "text",
+                                    ["text"] = entry.PlainText ?? string.Empty,
+                                    ["cache_control"] = new Dictionary<string, object> { ["type"] = "ephemeral" }
+                                }
+                            }, null);
+                        }
+                        break;
+                    }
+                }
+
+                var msgList = new List<object>(rawMsgList.Count);
+                foreach (var entry in rawMsgList)
+                {
+                    msgList.Add(new
+                    {
+                        role = entry.Role,
+                        content = entry.Blocks != null ? (object)entry.Blocks : (entry.PlainText ?? string.Empty)
+                    });
+                }
+
                 var effortProfile = ResolveEffortProfile(normalizedModelId, HasRecentToolError(messages));
+                object systemPayload = string.IsNullOrWhiteSpace(systemInstruction)
+                    ? (object)string.Empty
+                    : new[]
+                    {
+                        new Dictionary<string, object>
+                        {
+                            ["type"] = "text",
+                            ["text"] = systemInstruction,
+                            ["cache_control"] = new Dictionary<string, object> { ["type"] = "ephemeral" }
+                        }
+                    };
                 var payload = new Dictionary<string, object>
                 {
                     ["model"] = normalizedModelId,
                     ["max_tokens"] = effortProfile.ToolMaxOutputTokens,
                     ["temperature"] = 0.1,
-                    ["system"] = systemInstruction ?? string.Empty,
+                    ["system"] = systemPayload,
                     ["messages"] = msgList
                 };
 
                 if (tools != null && tools.Count > 0)
                 {
-                    var decls = new List<object>(tools.Count);
-                    foreach (LlmToolDeclaration t in tools)
+                    var decls = new List<Dictionary<string, object>>(tools.Count);
+                    for (int ti = 0; ti < tools.Count; ti++)
                     {
-                        decls.Add(new
+                        LlmToolDeclaration t = tools[ti];
+                        var td = new Dictionary<string, object>
                         {
-                            name = t.Name,
-                            description = t.Description,
-                            input_schema = CloneJsonObjectOrEmpty(t.ParametersSchemaJson, tempDocs)
-                        });
+                            ["name"] = t.Name,
+                            ["description"] = t.Description,
+                            ["input_schema"] = CloneJsonObjectOrEmpty(t.ParametersSchemaJson, tempDocs)
+                        };
+                        if (ti == tools.Count - 1)
+                        {
+                            td["cache_control"] = new Dictionary<string, object> { ["type"] = "ephemeral" };
+                        }
+                        decls.Add(td);
                     }
                     payload["tools"] = decls;
                 }
@@ -1007,7 +1063,11 @@ namespace GhCopilot.Core.Llm
             turnResult.Text = sb.ToString().Trim();
             if (doc.RootElement.TryGetProperty("usage", out JsonElement usageEl) && usageEl.ValueKind == JsonValueKind.Object)
             {
-                turnResult.Usage.PromptTokens = ReadNonNegativeInt(usageEl, "input_tokens");
+                turnResult.Usage.CacheReadTokens = ReadNonNegativeInt(usageEl, "cache_read_input_tokens");
+                turnResult.Usage.CacheWriteTokens = ReadNonNegativeInt(usageEl, "cache_creation_input_tokens");
+                turnResult.Usage.PromptTokens = ReadNonNegativeInt(usageEl, "input_tokens")
+                    + turnResult.Usage.CacheReadTokens
+                    + turnResult.Usage.CacheWriteTokens;
                 turnResult.Usage.ResponseTokens = ReadNonNegativeInt(usageEl, "output_tokens");
             }
             return turnResult;
@@ -1464,12 +1524,23 @@ namespace GhCopilot.Core.Llm
                     new { type = "text", text = userPrompt }
                 };
 
+            object systemBlock = string.IsNullOrWhiteSpace(systemInstruction)
+                ? (object)string.Empty
+                : new[]
+                {
+                    new Dictionary<string, object>
+                    {
+                        ["type"] = "text",
+                        ["text"] = systemInstruction,
+                        ["cache_control"] = new Dictionary<string, object> { ["type"] = "ephemeral" }
+                    }
+                };
             var payload = new
             {
                 model = normalizedModelId,
                 max_tokens = 4096,
                 temperature,
-                system = systemInstruction,
+                system = systemBlock,
                 messages = new[]
                 {
                     new { role = "user", content = contentValue }
@@ -2255,7 +2326,9 @@ namespace GhCopilot.Core.Llm
             if (doc.RootElement.TryGetProperty("usage", out JsonElement usageEl) &&
                 usageEl.ValueKind == JsonValueKind.Object)
             {
-                promptTokens = ReadNonNegativeInt(usageEl, "input_tokens");
+                promptTokens = ReadNonNegativeInt(usageEl, "input_tokens")
+                    + ReadNonNegativeInt(usageEl, "cache_read_input_tokens")
+                    + ReadNonNegativeInt(usageEl, "cache_creation_input_tokens");
                 responseTokens = ReadNonNegativeInt(usageEl, "output_tokens");
             }
 

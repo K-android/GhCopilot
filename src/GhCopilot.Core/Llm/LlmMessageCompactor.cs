@@ -13,7 +13,8 @@ namespace GhCopilot.Core.Llm
         public static void CompactInPlace(
             IList<LlmToolTurnMessage>? messages,
             int keepRecentMessages = 6,
-            int maxOldToolJsonChars = 900)
+            int maxOldToolJsonChars = 900,
+            int compactTriggerChars = 0)
         {
             if (messages == null || messages.Count <= 2) return;
 
@@ -48,7 +49,16 @@ namespace GhCopilot.Core.Llm
                 }
             }
 
-            // 2. Compact bulky JSON payloads from tool turns older than keepRecentMessages.
+            // 2. Cache-safe JSON compaction: skip mutating old text payloads below compactTriggerChars
+            // so Gemini/OpenAI implicit prefix caches stay intact on normal runs.
+            if (compactTriggerChars > 0)
+            {
+                int totalChars = EstimateMessageChars(messages);
+                if (totalChars < compactTriggerChars)
+                    return;
+            }
+
+            const string CompactedSuffix = "... [earlier tool output compacted]";
             int recentCutoff = Math.Max(1, messages.Count - Math.Max(2, keepRecentMessages));
             for (int i = 1; i < recentCutoff; i++)
             {
@@ -58,13 +68,31 @@ namespace GhCopilot.Core.Llm
                 foreach (LlmToolResult tr in m.ToolResults)
                 {
                     if (tr == null || string.IsNullOrWhiteSpace(tr.ResultJson)) continue;
+                    if (tr.ResultJson.EndsWith(CompactedSuffix, StringComparison.Ordinal)) continue;
                     if (tr.ResultJson.Length > 1400)
                     {
                         int cap = Math.Max(200, Math.Min(maxOldToolJsonChars, tr.ResultJson.Length));
-                        tr.ResultJson = tr.ResultJson.Substring(0, cap) + "... [earlier tool output compacted]";
+                        tr.ResultJson = tr.ResultJson.Substring(0, cap) + CompactedSuffix;
                     }
                 }
             }
+        }
+
+        private static int EstimateMessageChars(IList<LlmToolTurnMessage> messages)
+        {
+            int total = 0;
+            for (int i = 0; i < messages.Count; i++)
+            {
+                LlmToolTurnMessage m = messages[i];
+                if (m == null) continue;
+                total += m.Text?.Length ?? 0;
+                if (m.ToolResults != null)
+                {
+                    foreach (LlmToolResult tr in m.ToolResults)
+                        total += tr?.ResultJson?.Length ?? 0;
+                }
+            }
+            return total;
         }
     }
 }
