@@ -475,7 +475,8 @@ namespace GhCopilot.Core.Llm
             CancellationToken cancellationToken = default,
             string provider = "Gemini",
             string? customEndpointUrl = null,
-            Action<string>? onTextDelta = null)
+            Action<string>? onTextDelta = null,
+            Action<string>? onStatusNotice = null)
         {
             string cleanKey = SanitizeApiKey(apiKey);
             ValidateKeyAndModel(cleanKey, modelId, out string normalizedModel);
@@ -484,51 +485,85 @@ namespace GhCopilot.Core.Llm
             TimeSpan effectiveTimeout = timeout ?? TimeSpan.FromSeconds(Settings.AppSettings.DefaultRequestTimeoutSeconds);
             var stopwatch = Stopwatch.StartNew();
 
-            LlmToolTurnResult result;
-            if (normalizedProvider == "Anthropic")
+            Task<LlmToolTurnResult> ExecuteWithModelAsync(string targetModel)
             {
-                result = await SendAnthropicToolTurnAsync(
+                if (normalizedProvider == "Anthropic")
+                {
+                    return SendAnthropicToolTurnAsync(
+                        cleanKey,
+                        targetModel,
+                        systemInstruction,
+                        messages,
+                        tools,
+                        effectiveTimeout,
+                        customEndpointUrl,
+                        cancellationToken,
+                        onStatusNotice);
+                }
+                if (normalizedProvider == "OpenAI")
+                {
+                    return SendOpenAiToolTurnAsync(
+                        cleanKey,
+                        targetModel,
+                        systemInstruction,
+                        messages,
+                        tools,
+                        effectiveTimeout,
+                        customEndpointUrl,
+                        cancellationToken,
+                        onStatusNotice);
+                }
+                return SendGeminiToolTurnAsync(
                     cleanKey,
-                    normalizedModel,
-                    systemInstruction,
-                    messages,
-                    tools,
-                    effectiveTimeout,
-                    customEndpointUrl,
-                    cancellationToken).ConfigureAwait(false);
-            }
-            else if (normalizedProvider == "OpenAI")
-            {
-                result = await SendOpenAiToolTurnAsync(
-                    cleanKey,
-                    normalizedModel,
-                    systemInstruction,
-                    messages,
-                    tools,
-                    effectiveTimeout,
-                    customEndpointUrl,
-                    cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                result = await SendGeminiToolTurnAsync(
-                    cleanKey,
-                    normalizedModel,
+                    targetModel,
                     systemInstruction,
                     messages,
                     tools,
                     effectiveTimeout,
                     customEndpointUrl,
                     cancellationToken,
-                    onTextDelta).ConfigureAwait(false);
+                    onTextDelta,
+                    onStatusNotice);
+            }
+
+            string effectiveModel = normalizedModel;
+            LlmToolTurnResult result;
+            try
+            {
+                result = await ExecuteWithModelAsync(normalizedModel).ConfigureAwait(false);
+            }
+            catch (LlmApiException transientEx) when (transientEx.IsTransient)
+            {
+                string fallbackModel = LlmRetryPolicy.ResolveFallbackModel(normalizedProvider, normalizedModel);
+                if (string.IsNullOrWhiteSpace(fallbackModel) ||
+                    string.Equals(fallbackModel, normalizedModel, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw;
+                }
+
+                onStatusNotice?.Invoke($"'{normalizedModel}' overloaded — falling back to '{fallbackModel}'...");
+                result = await ExecuteWithModelAsync(fallbackModel).ConfigureAwait(false);
+                effectiveModel = fallbackModel;
+                result.FallbackNotice = $"Completed via fallback model '{fallbackModel}' after '{normalizedModel}' was overloaded ({(transientEx.StatusCode.HasValue ? $"HTTP {(int)transientEx.StatusCode.Value}" : "transient error")}).";
+                LlmDiagnosticsLog.Record(new LlmDiagnosticEvent
+                {
+                    Provider = normalizedProvider,
+                    ModelId = normalizedModel,
+                    FallbackModelId = fallbackModel,
+                    HttpStatus = transientEx.StatusCode.HasValue ? (int?)transientEx.StatusCode.Value : null,
+                    ReasonPhrase = transientEx.StatusCode?.ToString() ?? "Transient",
+                    Attempt = LlmRetryPolicy.DefaultMaxRetries + 1,
+                    Outcome = "fallback_succeeded",
+                    RawMessage = result.FallbackNotice
+                });
             }
 
             stopwatch.Stop();
             result.Usage.DurationMs = stopwatch.ElapsedMilliseconds;
             result.Usage.Provider = normalizedProvider;
-            result.Usage.ModelId = normalizedModel;
+            result.Usage.ModelId = effectiveModel;
             LastCallUsage = result.Usage;
-            Settings.ApiUsageBudgetStore.RecordUsage(normalizedProvider, normalizedModel, result.Usage.PromptTokens, result.Usage.ResponseTokens, result.Usage.DurationMs, "tool_turn", customEndpointUrl);
+            Settings.ApiUsageBudgetStore.RecordUsage(normalizedProvider, effectiveModel, result.Usage.PromptTokens, result.Usage.ResponseTokens, result.Usage.DurationMs, "tool_turn", customEndpointUrl);
             return result;
         }
 
@@ -541,7 +576,8 @@ namespace GhCopilot.Core.Llm
             TimeSpan timeout,
             string? customEndpointUrl,
             CancellationToken cancellationToken,
-            Action<string>? onTextDelta = null)
+            Action<string>? onTextDelta = null,
+            Action<string>? onStatusNotice = null)
         {
             string baseEndpoint = string.IsNullOrWhiteSpace(customEndpointUrl) ? _baseUrl : customEndpointUrl!.TrimEnd('/');
             string url = $"{baseEndpoint}/models/{Uri.EscapeDataString(normalizedModelId)}:generateContent";
@@ -713,7 +749,8 @@ namespace GhCopilot.Core.Llm
                         SupportsGeminiThinkingBudget(normalizedModelId),
                         timeout,
                         cancellationToken,
-                        onTextDelta).ConfigureAwait(false);
+                        onTextDelta,
+                        onStatusNotice).ConfigureAwait(false);
                 }
                 catch (LlmApiException streamEx) when (streamEx.StatusCode == HttpStatusCode.BadRequest ||
                                                        streamEx.StatusCode == HttpStatusCode.NotFound ||
@@ -731,7 +768,7 @@ namespace GhCopilot.Core.Llm
                     Content = new StringContent(requestJson, Encoding.UTF8, "application/json")
                 };
                 request.Headers.Add("x-goog-api-key", apiKey);
-                responseBody = await SendAndReadBodyAsync(request, apiKey, timeout, cancellationToken).ConfigureAwait(false);
+                responseBody = await SendAndReadBodyAsync(request, apiKey, timeout, cancellationToken, "Gemini", normalizedModelId, onStatusNotice).ConfigureAwait(false);
             }
             catch (LlmApiException apiEx) when (apiEx.StatusCode == HttpStatusCode.BadRequest && SupportsGeminiThinkingBudget(normalizedModelId))
             {
@@ -742,7 +779,7 @@ namespace GhCopilot.Core.Llm
                     Content = new StringContent(fallbackJson, Encoding.UTF8, "application/json")
                 };
                 fallbackReq.Headers.Add("x-goog-api-key", apiKey);
-                responseBody = await SendAndReadBodyAsync(fallbackReq, apiKey, timeout, cancellationToken).ConfigureAwait(false);
+                responseBody = await SendAndReadBodyAsync(fallbackReq, apiKey, timeout, cancellationToken, "Gemini", normalizedModelId, onStatusNotice).ConfigureAwait(false);
             }
             using JsonDocument doc = ParseJsonDocument(responseBody, apiKey);
 
@@ -829,7 +866,8 @@ namespace GhCopilot.Core.Llm
             IReadOnlyList<LlmToolDeclaration> tools,
             TimeSpan timeout,
             string? customEndpointUrl,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Action<string>? onStatusNotice = null)
         {
             string baseEndpoint = string.IsNullOrWhiteSpace(customEndpointUrl) ? AnthropicBaseUrl : customEndpointUrl!.TrimEnd('/');
             string url = $"{baseEndpoint}/messages";
@@ -1027,7 +1065,7 @@ namespace GhCopilot.Core.Llm
             request.Headers.Add("x-api-key", apiKey);
             request.Headers.Add("anthropic-version", "2023-06-01");
 
-            string responseBody = await SendAndReadBodyAsync(request, apiKey, timeout, cancellationToken).ConfigureAwait(false);
+            string responseBody = await SendAndReadBodyAsync(request, apiKey, timeout, cancellationToken, "Anthropic", normalizedModelId, onStatusNotice).ConfigureAwait(false);
             using JsonDocument doc = ParseJsonDocument(responseBody, apiKey);
 
             if (!doc.RootElement.TryGetProperty("content", out JsonElement content) ||
@@ -1081,7 +1119,8 @@ namespace GhCopilot.Core.Llm
             IReadOnlyList<LlmToolDeclaration> tools,
             TimeSpan timeout,
             string? customEndpointUrl,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Action<string>? onStatusNotice = null)
         {
             string baseEndpoint = string.IsNullOrWhiteSpace(customEndpointUrl) ? OpenAiBaseUrl : customEndpointUrl!.TrimEnd('/');
             string url = $"{baseEndpoint}/chat/completions";
@@ -1221,7 +1260,7 @@ namespace GhCopilot.Core.Llm
             };
             request.Headers.Add("Authorization", $"Bearer {apiKey}");
 
-            string responseBody = await SendAndReadBodyAsync(request, apiKey, timeout, cancellationToken).ConfigureAwait(false);
+            string responseBody = await SendAndReadBodyAsync(request, apiKey, timeout, cancellationToken, "OpenAI", normalizedModelId, onStatusNotice).ConfigureAwait(false);
             using JsonDocument doc = ParseJsonDocument(responseBody, apiKey);
 
             if (!doc.RootElement.TryGetProperty("choices", out JsonElement choices) ||
@@ -1794,52 +1833,160 @@ namespace GhCopilot.Core.Llm
             HttpRequestMessage request,
             string apiKey,
             TimeSpan timeout,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string providerLabel = "",
+            string modelLabel = "",
+            Action<string>? onStatusNotice = null,
+            int maxRetries = LlmRetryPolicy.DefaultMaxRetries)
         {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(timeout);
-
-            HttpResponseMessage response;
-            try
+            byte[]? bodyBytes = request.Content != null
+                ? await request.Content.ReadAsByteArrayAsync().ConfigureAwait(false)
+                : null;
+            string? mediaType = request.Content?.Headers?.ContentType?.MediaType;
+            string? charSet = request.Content?.Headers?.ContentType?.CharSet;
+            var reqHeaders = new List<(string Key, string[] Values)>();
+            foreach (var h in request.Headers)
             {
-                response = await _httpClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false);
+                reqHeaders.Add((h.Key, new List<string>(h.Value).ToArray()));
             }
-            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            var contentHeaders = new List<(string Key, string[] Values)>();
+            if (request.Content != null)
             {
-                throw new LlmApiException(
-                    $"LLM API request timed out after {timeout.TotalSeconds:F0}s.",
-                    statusCode: null,
-                    isTransient: true,
-                    innerException: ex);
-            }
-            catch (HttpRequestException ex)
-            {
-                string detail = ex.InnerException != null && !string.IsNullOrWhiteSpace(ex.InnerException.Message)
-                    ? $"{ex.Message} ({ex.InnerException.Message})"
-                    : ex.Message;
-                throw new LlmApiException(
-                    $"LLM API network error: {ScrubSecret(detail, apiKey)}",
-                    statusCode: null,
-                    isTransient: true,
-                    innerException: ex);
-            }
-
-            using (response)
-            {
-                string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                if (!response.IsSuccessStatusCode)
+                foreach (var h in request.Content.Headers)
                 {
-                    int code = (int)response.StatusCode;
-                    bool isTransient = code == 429 || code >= 500;
-                    string safeSnippet = ScrubSecret(Truncate(body, 400), apiKey);
-                    throw new LlmApiException(
-                        $"LLM API returned HTTP {code} ({response.ReasonPhrase}): {safeSnippet}",
-                        response.StatusCode,
-                        isTransient);
+                    if (!string.Equals(h.Key, "Content-Type", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(h.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                    {
+                        contentHeaders.Add((h.Key, new List<string>(h.Value).ToArray()));
+                    }
+                }
+            }
+
+            HttpRequestMessage CloneRequest()
+            {
+                var msg = new HttpRequestMessage(request.Method, request.RequestUri);
+                foreach (var h in reqHeaders) msg.Headers.TryAddWithoutValidation(h.Key, h.Values);
+                if (bodyBytes != null)
+                {
+                    var sc = new ByteArrayContent(bodyBytes);
+                    if (!string.IsNullOrWhiteSpace(mediaType))
+                    {
+                        sc.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(mediaType)
+                        {
+                            CharSet = string.IsNullOrWhiteSpace(charSet) ? null : charSet
+                        };
+                    }
+                    foreach (var ch in contentHeaders) sc.Headers.TryAddWithoutValidation(ch.Key, ch.Values);
+                    msg.Content = sc;
+                }
+                return msg;
+            }
+
+            for (int attempt = 0; attempt <= maxRetries; attempt++)
+            {
+                int? delayMs = null;
+                LlmApiException? terminalEx = null;
+
+                using (await LlmSharedConcurrencyGate.AcquireAsync(cancellationToken).ConfigureAwait(false))
+                using (var attemptRequest = CloneRequest())
+                using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    timeoutCts.CancelAfter(timeout);
+                    HttpResponseMessage response;
+                    try
+                    {
+                        response = await _httpClient.SendAsync(attemptRequest, timeoutCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        string msg = $"LLM API request timed out after {timeout.TotalSeconds:F0}s.";
+                        bool canRetry = attempt < maxRetries;
+                        LlmDiagnosticsLog.Record(new LlmDiagnosticEvent
+                        {
+                            Provider = providerLabel,
+                            ModelId = modelLabel,
+                            HttpStatus = 408,
+                            ReasonPhrase = "Timeout",
+                            Attempt = attempt + 1,
+                            Outcome = canRetry ? "retrying" : "failed",
+                            RawMessage = msg
+                        });
+                        if (!canRetry)
+                            throw new LlmApiException(msg, statusCode: HttpStatusCode.RequestTimeout, isTransient: true, innerException: ex);
+                        delayMs = LlmRetryPolicy.ComputeBackoffDelayMs(attempt);
+                        onStatusNotice?.Invoke($"Waiting for model capacity (timeout — retrying in {delayMs.Value / 1000.0:F1}s, attempt {attempt + 1}/{maxRetries})...");
+                        goto WaitBeforeNextAttempt;
+                    }
+                    catch (HttpRequestException ex)
+                    {
+                        string detail = ex.InnerException != null && !string.IsNullOrWhiteSpace(ex.InnerException.Message)
+                            ? $"{ex.Message} ({ex.InnerException.Message})"
+                            : ex.Message;
+                        string scrubbed = $"LLM API network error: {ScrubSecret(detail, apiKey)}";
+                        bool canRetry = attempt < maxRetries;
+                        LlmDiagnosticsLog.Record(new LlmDiagnosticEvent
+                        {
+                            Provider = providerLabel,
+                            ModelId = modelLabel,
+                            HttpStatus = null,
+                            ReasonPhrase = "NetworkError",
+                            Attempt = attempt + 1,
+                            Outcome = canRetry ? "retrying" : "failed",
+                            RawMessage = scrubbed
+                        });
+                        if (!canRetry)
+                            throw new LlmApiException(scrubbed, statusCode: null, isTransient: true, innerException: ex);
+                        delayMs = LlmRetryPolicy.ComputeBackoffDelayMs(attempt);
+                        onStatusNotice?.Invoke($"Waiting for model capacity (network error — retrying in {delayMs.Value / 1000.0:F1}s, attempt {attempt + 1}/{maxRetries})...");
+                        goto WaitBeforeNextAttempt;
+                    }
+
+                    using (response)
+                    {
+                        string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        if (response.IsSuccessStatusCode)
+                            return body;
+
+                        int code = (int)response.StatusCode;
+                        string reason = response.ReasonPhrase ?? response.StatusCode.ToString();
+                        string safeSnippet = ScrubSecret(Truncate(body, 400), apiKey);
+                        bool retryable = LlmRetryPolicy.IsRetryableStatus(code, body);
+                        bool hasHint = LlmRetryPolicy.TryParseRetryAfterSeconds(response, body, out double hintSec);
+                        double? retryHint = hasHint ? hintSec : (double?)null;
+                        bool canRetry = retryable && attempt < maxRetries;
+
+                        LlmDiagnosticsLog.Record(new LlmDiagnosticEvent
+                        {
+                            Provider = providerLabel,
+                            ModelId = modelLabel,
+                            HttpStatus = code,
+                            ReasonPhrase = reason,
+                            Attempt = attempt + 1,
+                            RetryAfterSeconds = retryHint,
+                            Outcome = canRetry ? "retrying" : (retryable ? "failed" : "non_transient"),
+                            RawMessage = safeSnippet
+                        });
+
+                        string fullErr = $"LLM API returned HTTP {code} ({reason}): {safeSnippet}";
+                        if (!canRetry)
+                        {
+                            terminalEx = new LlmApiException(fullErr, response.StatusCode, retryable);
+                        }
+                        else
+                        {
+                            delayMs = LlmRetryPolicy.ComputeBackoffDelayMs(attempt, retryHint);
+                            onStatusNotice?.Invoke($"Waiting for model capacity (HTTP {code}{(retryHint.HasValue ? $", hint {retryHint.Value:F0}s" : "")} — retrying in {delayMs.Value / 1000.0:F1}s, attempt {attempt + 1}/{maxRetries})...");
+                        }
+                    }
                 }
 
-                return body;
+            WaitBeforeNextAttempt:
+                if (terminalEx != null) throw terminalEx;
+                if (delayMs.HasValue)
+                    await Task.Delay(delayMs.Value, cancellationToken).ConfigureAwait(false);
             }
+
+            throw new LlmApiException("LLM API request failed after retries.", statusCode: null, isTransient: true);
         }
 
         private static (bool IsAvailable, string Message) VerifyModelInDataArray(
@@ -1952,114 +2099,177 @@ namespace GhCopilot.Core.Llm
             bool hadThinkingConfig,
             TimeSpan timeout,
             CancellationToken cancellationToken,
-            Action<string>? onTextDelta)
+            Action<string>? onTextDelta,
+            Action<string>? onStatusNotice = null)
         {
             string streamUrl = $"{baseEndpoint}/models/{Uri.EscapeDataString(normalizedModelId)}:streamGenerateContent?alt=sse";
             string effectiveJson = requestJson;
+            bool strippedThinking = false;
+            const int maxRetries = LlmRetryPolicy.DefaultMaxRetries;
 
-            for (int attempt = 0; attempt < 2; attempt++)
+            for (int attempt = 0; attempt <= maxRetries; attempt++)
             {
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeoutCts.CancelAfter(timeout);
+                int? delayMs = null;
+                LlmApiException? terminalEx = null;
 
-                using var request = new HttpRequestMessage(HttpMethod.Post, streamUrl)
+                using (await LlmSharedConcurrencyGate.AcquireAsync(cancellationToken).ConfigureAwait(false))
+                using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                using (var request = new HttpRequestMessage(HttpMethod.Post, streamUrl)
                 {
                     Content = new StringContent(effectiveJson, Encoding.UTF8, "application/json")
-                };
-                request.Headers.Add("x-goog-api-key", apiKey);
-
-                HttpResponseMessage response;
-                try
+                })
                 {
-                    response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
-                {
-                    throw new LlmApiException(
-                        $"LLM API streaming request timed out after {timeout.TotalSeconds:F0}s.",
-                        statusCode: null,
-                        isTransient: true,
-                        innerException: ex);
-                }
-                catch (HttpRequestException ex)
-                {
-                    string detail = ex.InnerException != null && !string.IsNullOrWhiteSpace(ex.InnerException.Message)
-                        ? $"{ex.Message} ({ex.InnerException.Message})"
-                        : ex.Message;
-                    throw new LlmApiException(
-                        $"LLM API network error: {ScrubSecret(detail, apiKey)}",
-                        statusCode: null,
-                        isTransient: true,
-                        innerException: ex);
-                }
+                    timeoutCts.CancelAfter(timeout);
+                    request.Headers.Add("x-goog-api-key", apiKey);
 
-                using (response)
-                {
-                    if (!response.IsSuccessStatusCode)
-                    {
-                        string errBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                        int code = (int)response.StatusCode;
-                        if (attempt == 0 && response.StatusCode == HttpStatusCode.BadRequest && hadThinkingConfig)
-                        {
-                            effectiveJson = StripThinkingConfigFromJson(requestJson);
-                            continue;
-                        }
-                        bool isTransient = code == 429 || code >= 500;
-                        string safeSnippet = ScrubSecret(Truncate(errBody, 400), apiKey);
-                        throw new LlmApiException(
-                            $"Gemini stream error HTTP {code} ({response.ReasonPhrase}): {safeSnippet}",
-                            response.StatusCode,
-                            isTransient);
-                    }
-
-                    using Stream stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
-                    using CancellationTokenRegistration reg = timeoutCts.Token.Register(() =>
-                    {
-                        try { stream.Dispose(); } catch { }
-                    });
-                    using var reader = new StreamReader(stream, Encoding.UTF8);
-
-                    var lines = new List<string>();
-                    string? line;
+                    HttpResponseMessage response;
                     try
                     {
-                        while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) != null)
-                        {
-                            timeoutCts.Token.ThrowIfCancellationRequested();
-                            if (string.IsNullOrWhiteSpace(line)) continue;
-                            string trimmed = line!.TrimStart();
-                            if (!trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) continue;
-                            string data = trimmed.Substring(5).Trim();
-                            if (string.IsNullOrWhiteSpace(data) || string.Equals(data, "[DONE]", StringComparison.OrdinalIgnoreCase))
-                                continue;
-
-                            // Invoke callback live as each SSE chunk arrives
-                            ExtractDeltaAndNotify(data, onTextDelta);
-                            lines.Add("data: " + data);
-                        }
-                    }
-                    catch (ObjectDisposedException ex) when (!cancellationToken.IsCancellationRequested)
-                    {
-                        throw new LlmApiException(
-                            $"LLM API stream timed out after {timeout.TotalSeconds:F0}s.",
-                            statusCode: null,
-                            isTransient: true,
-                            innerException: ex);
+                        response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
                     {
-                        throw new LlmApiException(
-                            $"LLM API stream timed out after {timeout.TotalSeconds:F0}s.",
-                            statusCode: null,
-                            isTransient: true,
-                            innerException: ex);
+                        string msg = $"LLM API streaming request timed out after {timeout.TotalSeconds:F0}s.";
+                        bool canRetry = attempt < maxRetries;
+                        LlmDiagnosticsLog.Record(new LlmDiagnosticEvent
+                        {
+                            Provider = "Gemini",
+                            ModelId = normalizedModelId,
+                            HttpStatus = 408,
+                            ReasonPhrase = "StreamTimeout",
+                            Attempt = attempt + 1,
+                            Outcome = canRetry ? "retrying" : "failed",
+                            RawMessage = msg
+                        });
+                        if (!canRetry)
+                            throw new LlmApiException(msg, statusCode: HttpStatusCode.RequestTimeout, isTransient: true, innerException: ex);
+                        delayMs = LlmRetryPolicy.ComputeBackoffDelayMs(attempt);
+                        onStatusNotice?.Invoke($"Waiting for model capacity (stream timeout — retrying in {delayMs.Value / 1000.0:F1}s, attempt {attempt + 1}/{maxRetries})...");
+                        goto WaitBeforeNextStreamAttempt;
+                    }
+                    catch (HttpRequestException ex)
+                    {
+                        string detail = ex.InnerException != null && !string.IsNullOrWhiteSpace(ex.InnerException.Message)
+                            ? $"{ex.Message} ({ex.InnerException.Message})"
+                            : ex.Message;
+                        string scrubbed = $"LLM API network error: {ScrubSecret(detail, apiKey)}";
+                        bool canRetry = attempt < maxRetries;
+                        LlmDiagnosticsLog.Record(new LlmDiagnosticEvent
+                        {
+                            Provider = "Gemini",
+                            ModelId = normalizedModelId,
+                            HttpStatus = null,
+                            ReasonPhrase = "StreamNetworkError",
+                            Attempt = attempt + 1,
+                            Outcome = canRetry ? "retrying" : "failed",
+                            RawMessage = scrubbed
+                        });
+                        if (!canRetry)
+                            throw new LlmApiException(scrubbed, statusCode: null, isTransient: true, innerException: ex);
+                        delayMs = LlmRetryPolicy.ComputeBackoffDelayMs(attempt);
+                        onStatusNotice?.Invoke($"Waiting for model capacity (network error — retrying in {delayMs.Value / 1000.0:F1}s, attempt {attempt + 1}/{maxRetries})...");
+                        goto WaitBeforeNextStreamAttempt;
                     }
 
-                    return ParseGeminiSseLines(lines, onTextDelta: null);
+                    using (response)
+                    {
+                        if (!response.IsSuccessStatusCode)
+                        {
+                            string errBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            int code = (int)response.StatusCode;
+                            if (!strippedThinking && response.StatusCode == HttpStatusCode.BadRequest && hadThinkingConfig)
+                            {
+                                strippedThinking = true;
+                                effectiveJson = StripThinkingConfigFromJson(requestJson);
+                                continue;
+                            }
+
+                            string reason = response.ReasonPhrase ?? response.StatusCode.ToString();
+                            string safeSnippet = ScrubSecret(Truncate(errBody, 400), apiKey);
+                            bool retryable = LlmRetryPolicy.IsRetryableStatus(code, errBody);
+                            bool hasHint = LlmRetryPolicy.TryParseRetryAfterSeconds(response, errBody, out double hintSec);
+                            double? retryHint = hasHint ? hintSec : (double?)null;
+                            bool canRetry = retryable && attempt < maxRetries;
+
+                            LlmDiagnosticsLog.Record(new LlmDiagnosticEvent
+                            {
+                                Provider = "Gemini",
+                                ModelId = normalizedModelId,
+                                HttpStatus = code,
+                                ReasonPhrase = reason,
+                                Attempt = attempt + 1,
+                                RetryAfterSeconds = retryHint,
+                                Outcome = canRetry ? "retrying" : (retryable ? "failed" : "non_transient"),
+                                RawMessage = safeSnippet
+                            });
+
+                            string fullErr = $"Gemini stream error HTTP {code} ({reason}): {safeSnippet}";
+                            if (!canRetry)
+                            {
+                                terminalEx = new LlmApiException(fullErr, response.StatusCode, retryable);
+                            }
+                            else
+                            {
+                                delayMs = LlmRetryPolicy.ComputeBackoffDelayMs(attempt, retryHint);
+                                onStatusNotice?.Invoke($"Waiting for model capacity (HTTP {code}{(retryHint.HasValue ? $", hint {retryHint.Value:F0}s" : "")} — retrying in {delayMs.Value / 1000.0:F1}s, attempt {attempt + 1}/{maxRetries})...");
+                            }
+                        }
+                        else
+                        {
+                            using Stream stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+                            using CancellationTokenRegistration reg = timeoutCts.Token.Register(() =>
+                            {
+                                try { stream.Dispose(); } catch { }
+                            });
+                            using var reader = new StreamReader(stream, Encoding.UTF8);
+
+                            var lines = new List<string>();
+                            string? line;
+                            try
+                            {
+                                while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) != null)
+                                {
+                                    timeoutCts.Token.ThrowIfCancellationRequested();
+                                    if (string.IsNullOrWhiteSpace(line)) continue;
+                                    string trimmed = line!.TrimStart();
+                                    if (!trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) continue;
+                                    string data = trimmed.Substring(5).Trim();
+                                    if (string.IsNullOrWhiteSpace(data) || string.Equals(data, "[DONE]", StringComparison.OrdinalIgnoreCase))
+                                        continue;
+
+                                    ExtractDeltaAndNotify(data, onTextDelta);
+                                    lines.Add("data: " + data);
+                                }
+                            }
+                            catch (ObjectDisposedException ex) when (!cancellationToken.IsCancellationRequested)
+                            {
+                                throw new LlmApiException(
+                                    $"LLM API stream timed out after {timeout.TotalSeconds:F0}s.",
+                                    statusCode: null,
+                                    isTransient: true,
+                                    innerException: ex);
+                            }
+                            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+                            {
+                                throw new LlmApiException(
+                                    $"LLM API stream timed out after {timeout.TotalSeconds:F0}s.",
+                                    statusCode: null,
+                                    isTransient: true,
+                                    innerException: ex);
+                            }
+
+                            return ParseGeminiSseLines(lines, onTextDelta: null);
+                        }
+                    }
                 }
+
+            WaitBeforeNextStreamAttempt:
+                if (terminalEx != null) throw terminalEx;
+                if (delayMs.HasValue)
+                    await Task.Delay(delayMs.Value, cancellationToken).ConfigureAwait(false);
             }
 
-            throw new LlmApiException("Gemini streaming failed after fallback.");
+            throw new LlmApiException("Gemini streaming failed after retries.", statusCode: null, isTransient: true);
         }
 
         private static void ExtractDeltaAndNotify(string chunkJson, Action<string>? onTextDelta)

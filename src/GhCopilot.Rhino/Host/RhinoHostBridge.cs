@@ -961,7 +961,13 @@ namespace GhCopilot.Rhino.Host
                             }
                             if (shouldFlush)
                                 ReportStage("🧠 Thought: " + snapshot);
-                        }).ConfigureAwait(false);
+                        },
+                        onStatusNotice: msg => ReportStage("⏳ " + msg)).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(turnResult.FallbackNotice))
+                    {
+                        allNotes.Add(turnResult.FallbackNotice);
+                        ReportStage("⚡ " + turnResult.FallbackNotice);
+                    }
                 }
                 catch (OperationCanceledException)
                 {

@@ -1224,6 +1224,78 @@ namespace GhCopilot.Tests
             Assert.Contains("def safe_replace(", preamble);
         }
 
+        [Fact]
+        public void LlmRetryPolicy_ClassifiesTransientAndNonTransientStatusesAccurately()
+        {
+            Assert.True(GhCopilot.Core.Llm.LlmRetryPolicy.IsRetryableStatus(429, "{\"error\":\"rate_limit_exceeded\"}"));
+            Assert.True(GhCopilot.Core.Llm.LlmRetryPolicy.IsRetryableStatus(408, "Request Timeout"));
+            Assert.True(GhCopilot.Core.Llm.LlmRetryPolicy.IsRetryableStatus(500, "Internal Server Error"));
+            Assert.True(GhCopilot.Core.Llm.LlmRetryPolicy.IsRetryableStatus(503, "Service Unavailable"));
+
+            Assert.False(GhCopilot.Core.Llm.LlmRetryPolicy.IsRetryableStatus(400, "Bad Request"));
+            Assert.False(GhCopilot.Core.Llm.LlmRetryPolicy.IsRetryableStatus(401, "Unauthorized"));
+            Assert.False(GhCopilot.Core.Llm.LlmRetryPolicy.IsRetryableStatus(402, "Payment Required"));
+            Assert.False(GhCopilot.Core.Llm.LlmRetryPolicy.IsRetryableStatus(403, "Forbidden"));
+            Assert.False(GhCopilot.Core.Llm.LlmRetryPolicy.IsRetryableStatus(404, "Not Found"));
+            Assert.False(GhCopilot.Core.Llm.LlmRetryPolicy.IsRetryableStatus(422, "Unprocessable Entity"));
+            Assert.False(GhCopilot.Core.Llm.LlmRetryPolicy.IsRetryableStatus(429, "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"You exceeded your current quota, check your plan and billing.\"}}"));
+        }
+
+        [Fact]
+        public void LlmRetryPolicy_ParsesRetryAfterAndComputesBoundedBackoffWithJitter()
+        {
+            Assert.True(GhCopilot.Core.Llm.LlmRetryPolicy.TryParseRetryAfterSeconds(null, "Rate limit hit. Please retry in 4.5 seconds.", out double parsedText));
+            Assert.InRange(parsedText, 4.4, 4.6);
+
+            Assert.True(GhCopilot.Core.Llm.LlmRetryPolicy.TryParseRetryAfterSeconds(null, "{\"retryDelay\": \"6s\"}", out double parsedJson));
+            Assert.InRange(parsedJson, 5.9, 6.1);
+
+            var rng = new Random(42);
+            int d0 = GhCopilot.Core.Llm.LlmRetryPolicy.ComputeBackoffDelayMs(0, null, rng);
+            int d1 = GhCopilot.Core.Llm.LlmRetryPolicy.ComputeBackoffDelayMs(1, null, rng);
+            int d2 = GhCopilot.Core.Llm.LlmRetryPolicy.ComputeBackoffDelayMs(2, null, rng);
+            int d3 = GhCopilot.Core.Llm.LlmRetryPolicy.ComputeBackoffDelayMs(3, null, rng);
+            Assert.InRange(d0, 800, 1200);
+            Assert.InRange(d1, 1600, 2400);
+            Assert.InRange(d2, 3200, 4800);
+            Assert.InRange(d3, 6400, 9600);
+
+            int hinted = GhCopilot.Core.Llm.LlmRetryPolicy.ComputeBackoffDelayMs(0, 7.0, rng);
+            Assert.InRange(hinted, 7100, 7450);
+        }
+
+        [Fact]
+        public void LlmRetryPolicy_ResolvesSameProviderFlashFallbackModels()
+        {
+            Assert.Equal("gemini-4-hydrogen", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("Gemini", "gemini-4-neon"));
+            Assert.Equal("gemini-2.5-flash", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("Gemini", "gemini-4-hydrogen"));
+            Assert.Equal("gemini-2.5-flash", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("Gemini", "gemini-2.5-pro"));
+            Assert.Equal("claude-haiku-4-5-20251001", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("Anthropic", "claude-sonnet-4-5"));
+            Assert.Equal(string.Empty, GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("Anthropic", "claude-haiku-4-5-20251001"));
+            Assert.Equal("gpt-5-mini", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("OpenAI", "gpt-5"));
+            Assert.Equal("gpt-4o-mini", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("OpenAI", "gpt-4o"));
+        }
+
+        [Fact]
+        public void LlmDiagnosticsLog_RecordsAndReadsRecentEvents()
+        {
+            GhCopilot.Core.Llm.LlmDiagnosticsLog.Record(new GhCopilot.Core.Llm.LlmDiagnosticEvent
+            {
+                Provider = "Gemini",
+                ModelId = "gemini-4-neon",
+                FallbackModelId = "gemini-4-hydrogen",
+                HttpStatus = 503,
+                ReasonPhrase = "Service Unavailable",
+                Attempt = 2,
+                Outcome = "retrying",
+                RawMessage = "Unit test capacity notice"
+            });
+
+            List<GhCopilot.Core.Llm.LlmDiagnosticEvent> recent = GhCopilot.Core.Llm.LlmDiagnosticsLog.ReadRecent(5);
+            Assert.NotEmpty(recent);
+            Assert.Contains(recent, e => e.HttpStatus == 503 && e.RawMessage == "Unit test capacity notice");
+        }
+
         private sealed class StubHttpHandler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;

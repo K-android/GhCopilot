@@ -43,6 +43,7 @@ namespace GhCopilot.Core.Llm
         public List<LlmToolCall> ToolCalls { get; set; } = new List<LlmToolCall>();
         public string? RawProviderPartsJson { get; set; }
         public LlmUsage Usage { get; set; } = new LlmUsage();
+        public string FallbackNotice { get; set; } = string.Empty;
         public bool HasToolCalls => ToolCalls != null && ToolCalls.Count > 0;
     }
 }
