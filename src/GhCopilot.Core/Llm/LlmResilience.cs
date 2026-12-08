@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -163,10 +164,11 @@ namespace GhCopilot.Core.Llm
         }
 
         /// <summary>
-        /// Resolves a fast/Flash-tier same-provider fallback model when the primary model is overloaded (429/503/5xx).
-        /// Returns empty string when already on the fastest tier or provider is unknown.
+        /// Ordered 1-step-lower same-provider fallback ladder when the active model hits high demand (429/503/5xx),
+        /// e.g. gemini-4-carbon -> gemini-4-argon -> gemini-4-neon -> gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.5-flash-lite.
+        /// Keeps running on the user's primary key before ever touching a secondary key.
         /// </summary>
-        public static string ResolveFallbackModel(string? provider, string? modelId)
+        public static IReadOnlyList<string> ResolveSameKeyStepDownChain(string? provider, string? modelId)
         {
             string p = (provider ?? "Gemini").Trim();
             string m = (modelId ?? string.Empty).Trim();
@@ -174,36 +176,73 @@ namespace GhCopilot.Core.Llm
 
             if (string.Equals(p, "Gemini", StringComparison.OrdinalIgnoreCase))
             {
-                if (lower.Contains("gemini-4-carbon") || lower.Contains("gemini-4-argon") || lower.Contains("gemini-4-neon"))
-                    return "gemini-4-hydrogen";
+                if (lower.Contains("gemini-4-carbon"))
+                    return new[] { "gemini-4-argon", "gemini-4-neon", "gemini-4-hydrogen" };
+                if (lower.Contains("gemini-4-argon"))
+                    return new[] { "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash" };
+                if (lower.Contains("gemini-4-neon"))
+                    return new[] { "gemini-4-hydrogen", "gemini-3.8-flash" };
                 if (lower.Contains("gemini-4-hydrogen"))
-                    return "gemini-2.5-flash";
+                    return new[] { "gemini-3.8-flash", "gemini-3.5-flash-lite" };
+                if (lower.Contains("3.1-pro"))
+                    return new[] { "gemini-3.8-flash", "gemini-3.5-flash-lite" };
+                if (lower.Contains("3.8-flash"))
+                    return new[] { "gemini-3.5-flash-lite", "gemini-2.5-flash" };
+                if (lower.Contains("2.5-pro"))
+                    return new[] { "gemini-2.5-flash", "gemini-3.5-flash-lite" };
                 if (lower.Contains("pro") || lower.Contains("ultra"))
-                    return "gemini-2.5-flash";
+                    return new[] { "gemini-3.8-flash", "gemini-2.5-flash" };
                 if (lower.Contains("2.5-flash") && !lower.Contains("lite"))
-                    return "gemini-2.5-flash-lite";
-                return string.Empty;
+                    return new[] { "gemini-3.5-flash-lite" };
+                return Array.Empty<string>();
             }
 
             if (string.Equals(p, "Anthropic", StringComparison.OrdinalIgnoreCase))
             {
                 if (lower.Contains("haiku"))
-                    return string.Empty;
+                    return Array.Empty<string>();
+                if (lower.Contains("opus"))
+                    return new[] { "claude-sonnet-4-5", "claude-haiku-4-5-20251001" };
                 if (lower.Contains("4-") || lower.Contains("-4"))
-                    return "claude-haiku-4-5-20251001";
-                return "claude-3-5-haiku-latest";
+                    return new[] { "claude-haiku-4-5-20251001" };
+                return new[] { "claude-3-5-haiku-latest" };
             }
 
             if (string.Equals(p, "OpenAI", StringComparison.OrdinalIgnoreCase))
             {
                 if (lower.Contains("mini") || lower.Contains("nano"))
-                    return string.Empty;
+                    return Array.Empty<string>();
                 if (lower.StartsWith("gpt-5", StringComparison.OrdinalIgnoreCase))
-                    return "gpt-5-mini";
-                return "gpt-4o-mini";
+                    return new[] { "gpt-5-mini", "gpt-4.1-mini" };
+                if (lower.StartsWith("gpt-4.1", StringComparison.OrdinalIgnoreCase))
+                    return new[] { "gpt-4.1-mini" };
+                return new[] { "gpt-4o-mini" };
             }
 
-            return string.Empty;
+            return Array.Empty<string>();
+        }
+
+        /// <summary>
+        /// Resolves the immediate 1-step-lower same-provider fallback model when the primary model is overloaded (429/503/5xx).
+        /// </summary>
+        public static string ResolveFallbackModel(string? provider, string? modelId)
+        {
+            IReadOnlyList<string> chain = ResolveSameKeyStepDownChain(provider, modelId);
+            return chain.Count > 0 ? chain[0] : string.Empty;
+        }
+
+        /// <summary>
+        /// Secondary Backup Key should ONLY run when the primary key completely fails
+        /// (exhausted capacity across step-down models, 401/403 auth, 402 billing, or hard 429 quota),
+        /// never for malformed 400/404/422 payload errors.
+        /// </summary>
+        public static bool ShouldTrySecondaryKey(LlmApiException? ex)
+        {
+            if (ex == null) return false;
+            if (ex.IsTransient) return true;
+            if (!ex.StatusCode.HasValue) return false;
+            int code = (int)ex.StatusCode.Value;
+            return code == 401 || code == 402 || code == 403 || code == 429;
         }
 
         private static double ClampWait(double sec) => Math.Max(0.5, Math.Min(MaxWaitSeconds, sec));

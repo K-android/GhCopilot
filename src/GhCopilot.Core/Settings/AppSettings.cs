@@ -99,6 +99,15 @@ namespace GhCopilot.Core.Settings
         [JsonPropertyName("companyEndpointUrl")]
         public string CompanyEndpointUrl { get; set; } = string.Empty;
 
+        [JsonPropertyName("secondaryProvider")]
+        public string SecondaryProvider { get; set; } = string.Empty;
+
+        [JsonPropertyName("secondaryModelId")]
+        public string SecondaryModelId { get; set; } = string.Empty;
+
+        [JsonPropertyName("secondaryEndpointUrl")]
+        public string SecondaryEndpointUrl { get; set; } = string.Empty;
+
         [JsonPropertyName("sharedLibraryFolder")]
         public string SharedLibraryFolder { get; set; } = string.Empty;
 

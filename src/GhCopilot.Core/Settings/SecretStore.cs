@@ -20,6 +20,28 @@ namespace GhCopilot.Core.Settings
             return SharedCopilotPaths.GetApiKeyPath();
         }
 
+        public static string GetSecondaryKeyFilePath()
+        {
+            string primary = GetDefaultKeyFilePath();
+            string dir = Path.GetDirectoryName(primary) ?? ".";
+            return Path.Combine(dir, "api_key_secondary.dat");
+        }
+
+        public static void SaveSecondaryApiKey(string apiKey)
+        {
+            SaveApiKey(apiKey, GetSecondaryKeyFilePath());
+        }
+
+        public static bool TryLoadSecondaryApiKey(out string? apiKey)
+        {
+            return TryLoadApiKey(out apiKey, GetSecondaryKeyFilePath(), allowEnvironmentFallback: false);
+        }
+
+        public static void DeleteSecondaryApiKey()
+        {
+            DeleteApiKey(GetSecondaryKeyFilePath());
+        }
+
         public static void SaveApiKey(string apiKey, string? filePath = null)
         {
             if (string.IsNullOrWhiteSpace(apiKey))

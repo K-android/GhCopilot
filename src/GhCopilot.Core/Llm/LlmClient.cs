@@ -485,85 +485,157 @@ namespace GhCopilot.Core.Llm
             TimeSpan effectiveTimeout = timeout ?? TimeSpan.FromSeconds(Settings.AppSettings.DefaultRequestTimeoutSeconds);
             var stopwatch = Stopwatch.StartNew();
 
-            Task<LlmToolTurnResult> ExecuteWithModelAsync(string targetModel)
+            Task<LlmToolTurnResult> ExecuteWithCredentialsAsync(string targetKey, string targetProvider, string targetModel, string? targetEndpoint)
             {
-                if (normalizedProvider == "Anthropic")
+                if (targetProvider == "Anthropic")
                 {
                     return SendAnthropicToolTurnAsync(
-                        cleanKey,
+                        targetKey,
                         targetModel,
                         systemInstruction,
                         messages,
                         tools,
                         effectiveTimeout,
-                        customEndpointUrl,
+                        targetEndpoint,
                         cancellationToken,
                         onStatusNotice);
                 }
-                if (normalizedProvider == "OpenAI")
+                if (targetProvider == "OpenAI")
                 {
                     return SendOpenAiToolTurnAsync(
-                        cleanKey,
+                        targetKey,
                         targetModel,
                         systemInstruction,
                         messages,
                         tools,
                         effectiveTimeout,
-                        customEndpointUrl,
+                        targetEndpoint,
                         cancellationToken,
                         onStatusNotice);
                 }
                 return SendGeminiToolTurnAsync(
-                    cleanKey,
+                    targetKey,
                     targetModel,
                     systemInstruction,
                     messages,
                     tools,
                     effectiveTimeout,
-                    customEndpointUrl,
+                    targetEndpoint,
                     cancellationToken,
                     onTextDelta,
                     onStatusNotice);
             }
 
+            string effectiveProvider = normalizedProvider;
             string effectiveModel = normalizedModel;
-            LlmToolTurnResult result;
+            string? effectiveEndpoint = customEndpointUrl;
+            LlmToolTurnResult? result = null;
+            LlmApiException? primaryFailure = null;
+
+            // Tier 1: Primary key -> try active model, then step down 1-tier at a time on same provider/key
             try
             {
-                result = await ExecuteWithModelAsync(normalizedModel).ConfigureAwait(false);
+                result = await ExecuteWithCredentialsAsync(cleanKey, normalizedProvider, normalizedModel, customEndpointUrl).ConfigureAwait(false);
             }
-            catch (LlmApiException transientEx) when (transientEx.IsTransient)
+            catch (LlmApiException ex)
             {
-                string fallbackModel = LlmRetryPolicy.ResolveFallbackModel(normalizedProvider, normalizedModel);
-                if (string.IsNullOrWhiteSpace(fallbackModel) ||
-                    string.Equals(fallbackModel, normalizedModel, StringComparison.OrdinalIgnoreCase))
+                primaryFailure = ex;
+                if (ex.IsTransient)
                 {
-                    throw;
-                }
+                    IReadOnlyList<string> stepChain = LlmRetryPolicy.ResolveSameKeyStepDownChain(normalizedProvider, normalizedModel);
+                    for (int si = 0; si < stepChain.Count && si < 2; si++)
+                    {
+                        string stepModel = stepChain[si];
+                        if (string.IsNullOrWhiteSpace(stepModel) ||
+                            string.Equals(stepModel, normalizedModel, StringComparison.OrdinalIgnoreCase))
+                            continue;
 
-                onStatusNotice?.Invoke($"'{normalizedModel}' overloaded — falling back to '{fallbackModel}'...");
-                result = await ExecuteWithModelAsync(fallbackModel).ConfigureAwait(false);
-                effectiveModel = fallbackModel;
-                result.FallbackNotice = $"Completed via fallback model '{fallbackModel}' after '{normalizedModel}' was overloaded ({(transientEx.StatusCode.HasValue ? $"HTTP {(int)transientEx.StatusCode.Value}" : "transient error")}).";
-                LlmDiagnosticsLog.Record(new LlmDiagnosticEvent
+                        onStatusNotice?.Invoke($"'{normalizedModel}' high demand — stepping down to '{stepModel}' on primary key...");
+                        try
+                        {
+                            result = await ExecuteWithCredentialsAsync(cleanKey, normalizedProvider, stepModel, customEndpointUrl).ConfigureAwait(false);
+                            effectiveModel = stepModel;
+                            result.FallbackNotice = $"Stepped down to '{stepModel}' after '{normalizedModel}' hit high demand ({(ex.StatusCode.HasValue ? $"HTTP {(int)ex.StatusCode.Value}" : "transient error")}).";
+                            LlmDiagnosticsLog.Record(new LlmDiagnosticEvent
+                            {
+                                Provider = normalizedProvider,
+                                ModelId = normalizedModel,
+                                FallbackModelId = stepModel,
+                                HttpStatus = ex.StatusCode.HasValue ? (int?)ex.StatusCode.Value : null,
+                                ReasonPhrase = ex.StatusCode?.ToString() ?? "Transient",
+                                Attempt = LlmRetryPolicy.DefaultMaxRetries + 1 + si,
+                                Outcome = "fallback_succeeded",
+                                RawMessage = result.FallbackNotice
+                            });
+                            primaryFailure = null;
+                            break;
+                        }
+                        catch (LlmApiException stepEx)
+                        {
+                            primaryFailure = stepEx;
+                            if (!stepEx.IsTransient)
+                                break;
+                        }
+                    }
+                }
+            }
+
+            // Tier 2: Secondary Backup Key — ONLY if the primary key completely failed
+            if (result == null && primaryFailure != null &&
+                LlmRetryPolicy.ShouldTrySecondaryKey(primaryFailure) &&
+                Settings.SecretStore.TryLoadSecondaryApiKey(out string? secKeyRaw) &&
+                !string.IsNullOrWhiteSpace(secKeyRaw))
+            {
+                string cleanSecKey = SanitizeApiKey(secKeyRaw!);
+                var secCfg = Settings.AppSettings.Load();
+                string secProvider = string.IsNullOrWhiteSpace(secCfg.SecondaryProvider)
+                    ? normalizedProvider
+                    : NormalizeProvider(secCfg.SecondaryProvider);
+                string? secEndpoint = !string.IsNullOrWhiteSpace(secCfg.SecondaryEndpointUrl)
+                    ? secCfg.SecondaryEndpointUrl.Trim()
+                    : (string.Equals(secProvider, normalizedProvider, StringComparison.OrdinalIgnoreCase) ? customEndpointUrl : null);
+                string secModel = !string.IsNullOrWhiteSpace(secCfg.SecondaryModelId)
+                    ? secCfg.SecondaryModelId.Trim()
+                    : (string.Equals(secProvider, normalizedProvider, StringComparison.OrdinalIgnoreCase)
+                        ? normalizedModel
+                        : (secProvider == "Gemini" ? "gemini-3.8-flash" : secProvider == "Anthropic" ? "claude-3-5-haiku-latest" : "gpt-4.1-mini"));
+
+                bool isIdenticalCreds = string.Equals(cleanSecKey, cleanKey, StringComparison.Ordinal) &&
+                                        string.Equals(secProvider, normalizedProvider, StringComparison.OrdinalIgnoreCase) &&
+                                        string.Equals(secEndpoint ?? string.Empty, customEndpointUrl ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+                if (!isIdenticalCreds)
                 {
-                    Provider = normalizedProvider,
-                    ModelId = normalizedModel,
-                    FallbackModelId = fallbackModel,
-                    HttpStatus = transientEx.StatusCode.HasValue ? (int?)transientEx.StatusCode.Value : null,
-                    ReasonPhrase = transientEx.StatusCode?.ToString() ?? "Transient",
-                    Attempt = LlmRetryPolicy.DefaultMaxRetries + 1,
-                    Outcome = "fallback_succeeded",
-                    RawMessage = result.FallbackNotice
-                });
+                    onStatusNotice?.Invoke($"Primary key failed — switching to Secondary Backup Key ({secProvider}/{secModel})...");
+                    result = await ExecuteWithCredentialsAsync(cleanSecKey, secProvider, secModel, secEndpoint).ConfigureAwait(false);
+                    effectiveProvider = secProvider;
+                    effectiveModel = secModel;
+                    effectiveEndpoint = secEndpoint;
+                    result.FallbackNotice = $"Switched to Secondary Backup Key ({secProvider}/{secModel}) after primary key failed ({(primaryFailure.StatusCode.HasValue ? $"HTTP {(int)primaryFailure.StatusCode.Value}" : "error")}).";
+                    LlmDiagnosticsLog.Record(new LlmDiagnosticEvent
+                    {
+                        Provider = secProvider,
+                        ModelId = normalizedModel,
+                        FallbackModelId = secModel,
+                        HttpStatus = primaryFailure.StatusCode.HasValue ? (int?)primaryFailure.StatusCode.Value : null,
+                        ReasonPhrase = primaryFailure.StatusCode?.ToString() ?? "PrimaryFailed",
+                        Outcome = "secondary_key_fallback",
+                        RawMessage = result.FallbackNotice
+                    });
+                }
+            }
+
+            if (result == null)
+            {
+                throw primaryFailure ?? new LlmApiException("LLM API request failed.");
             }
 
             stopwatch.Stop();
             result.Usage.DurationMs = stopwatch.ElapsedMilliseconds;
-            result.Usage.Provider = normalizedProvider;
+            result.Usage.Provider = effectiveProvider;
             result.Usage.ModelId = effectiveModel;
             LastCallUsage = result.Usage;
-            Settings.ApiUsageBudgetStore.RecordUsage(normalizedProvider, effectiveModel, result.Usage.PromptTokens, result.Usage.ResponseTokens, result.Usage.DurationMs, "tool_turn", customEndpointUrl);
+            Settings.ApiUsageBudgetStore.RecordUsage(effectiveProvider, effectiveModel, result.Usage.PromptTokens, result.Usage.ResponseTokens, result.Usage.DurationMs, "tool_turn", effectiveEndpoint);
             return result;
         }
 

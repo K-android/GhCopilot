@@ -1268,12 +1268,24 @@ namespace GhCopilot.Tests
         public void LlmRetryPolicy_ResolvesSameProviderFlashFallbackModels()
         {
             Assert.Equal("gemini-4-hydrogen", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("Gemini", "gemini-4-neon"));
-            Assert.Equal("gemini-2.5-flash", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("Gemini", "gemini-4-hydrogen"));
+            Assert.Equal("gemini-3.8-flash", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("Gemini", "gemini-4-hydrogen"));
+            Assert.Equal("gemini-3.8-flash", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("Gemini", "gemini-3.1-pro-preview"));
             Assert.Equal("gemini-2.5-flash", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("Gemini", "gemini-2.5-pro"));
             Assert.Equal("claude-haiku-4-5-20251001", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("Anthropic", "claude-sonnet-4-5"));
             Assert.Equal(string.Empty, GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("Anthropic", "claude-haiku-4-5-20251001"));
             Assert.Equal("gpt-5-mini", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("OpenAI", "gpt-5"));
             Assert.Equal("gpt-4o-mini", GhCopilot.Core.Llm.LlmRetryPolicy.ResolveFallbackModel("OpenAI", "gpt-4o"));
+
+            var carbonChain = GhCopilot.Core.Llm.LlmRetryPolicy.ResolveSameKeyStepDownChain("Gemini", "gemini-4-carbon");
+            Assert.Equal(new[] { "gemini-4-argon", "gemini-4-neon", "gemini-4-hydrogen" }, carbonChain);
+            var hydrogenChain = GhCopilot.Core.Llm.LlmRetryPolicy.ResolveSameKeyStepDownChain("Gemini", "gemini-4-hydrogen");
+            Assert.Equal(new[] { "gemini-3.8-flash", "gemini-3.5-flash-lite" }, hydrogenChain);
+
+            Assert.True(GhCopilot.Core.Llm.LlmRetryPolicy.ShouldTrySecondaryKey(new GhCopilot.Core.Llm.LlmApiException("quota", System.Net.HttpStatusCode.PaymentRequired, isTransient: false)));
+            Assert.True(GhCopilot.Core.Llm.LlmRetryPolicy.ShouldTrySecondaryKey(new GhCopilot.Core.Llm.LlmApiException("unauth", System.Net.HttpStatusCode.Unauthorized, isTransient: false)));
+            Assert.True(GhCopilot.Core.Llm.LlmRetryPolicy.ShouldTrySecondaryKey(new GhCopilot.Core.Llm.LlmApiException("busy", System.Net.HttpStatusCode.ServiceUnavailable, isTransient: true)));
+            Assert.False(GhCopilot.Core.Llm.LlmRetryPolicy.ShouldTrySecondaryKey(new GhCopilot.Core.Llm.LlmApiException("bad req", System.Net.HttpStatusCode.BadRequest, isTransient: false)));
+            Assert.False(GhCopilot.Core.Llm.LlmRetryPolicy.ShouldTrySecondaryKey(new GhCopilot.Core.Llm.LlmApiException("not found", System.Net.HttpStatusCode.NotFound, isTransient: false)));
         }
 
         [Fact]
