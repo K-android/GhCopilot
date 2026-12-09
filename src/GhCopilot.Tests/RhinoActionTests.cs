@@ -1222,6 +1222,26 @@ namespace GhCopilot.Tests
             Assert.Contains("def make_hollow_rhs(", preamble);
             Assert.Contains("def make_hollow_chs(", preamble);
             Assert.Contains("def safe_replace(", preamble);
+            Assert.Contains("def import_file(", preamble);
+            Assert.Contains("def import_bridge_manifest(", preamble);
+            Assert.Contains("def _parse_obj_fallback(", preamble);
+        }
+
+        [Fact]
+        public void RhinoPythonSafetyValidator_BlocksRunScriptImportMacro_WithHeadlessHint()
+        {
+            var blockedObj = GhCopilot.Core.Rhino.RhinoPythonSafetyValidator.Validate(
+                "import Rhino\nRhino.RhinoApp.RunScript('_-Import \"C:\\\\temp\\\\elem.obj\" _Enter', False)");
+            Assert.False(blockedObj.IsAllowed);
+            Assert.Contains(blockedObj.BlockedReasons, r => r.Contains("mh.import_file"));
+
+            var blockedRs = GhCopilot.Core.Rhino.RhinoPythonSafetyValidator.Validate(
+                "import rhinoscriptsyntax as rs\nrs.Command('_-Import \"C:\\\\temp\\\\elem.sat\" _Enter')");
+            Assert.False(blockedRs.IsAllowed);
+
+            var allowedHeadless = GhCopilot.Core.Rhino.RhinoPythonSafetyValidator.Validate(
+                "res = mh.import_bridge_manifest(r'C:\\temp\\manifest.json')\nprint(res['importedCount'])");
+            Assert.True(allowedHeadless.IsAllowed);
         }
 
         [Fact]

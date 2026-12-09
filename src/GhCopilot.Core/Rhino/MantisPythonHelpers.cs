@@ -518,6 +518,212 @@ class _MantisHelpers(object):
             json.dump(payload, fp, indent=2)
         return out_path
 
+    def _ensure_layer(self, layer_path):
+        if not layer_path:
+            return doc.Layers.CurrentLayerIndex
+        parts = [p.strip() for p in str(layer_path).split('::') if p.strip()]
+        if not parts:
+            return doc.Layers.CurrentLayerIndex
+        parent_id = System.Guid.Empty
+        cur_idx = doc.Layers.CurrentLayerIndex
+        for part in parts:
+            found_idx = -1
+            for lyr in doc.Layers:
+                if lyr is None or lyr.IsDeleted:
+                    continue
+                if lyr.Name == part and lyr.ParentLayerId == parent_id:
+                    found_idx = lyr.Index
+                    parent_id = lyr.Id
+                    break
+            if found_idx < 0:
+                nl = Rhino.DocObjects.Layer()
+                nl.Name = part
+                if parent_id != System.Guid.Empty:
+                    nl.ParentLayerId = parent_id
+                found_idx = doc.Layers.Add(nl)
+                if found_idx >= 0:
+                    parent_id = doc.Layers[found_idx].Id
+            if found_idx >= 0:
+                cur_idx = found_idx
+        return cur_idx
+
+    def _parse_obj_fallback(self, file_path, unit_scale=1.0):
+        mesh = rg.Mesh()
+        verts = []
+        with open(file_path, 'r') as fp:
+            for raw in fp:
+                line = raw.strip()
+                if not line or line.startswith('#'):
+                    continue
+                parts = line.split()
+                if not parts:
+                    continue
+                if parts[0] == 'v' and len(parts) >= 4:
+                    x = float(parts[1]) * unit_scale
+                    y = float(parts[2]) * unit_scale
+                    z = float(parts[3]) * unit_scale
+                    verts.append(mesh.Vertices.Add(x, y, z))
+                elif parts[0] == 'f' and len(parts) >= 4:
+                    fidx = []
+                    for tok in parts[1:]:
+                        v_str = tok.split('/')[0]
+                        if not v_str:
+                            continue
+                        vi = int(v_str)
+                        vi = (len(verts) + vi) if vi < 0 else (vi - 1)
+                        if 0 <= vi < len(verts):
+                            fidx.append(verts[vi])
+                    if len(fidx) == 3:
+                        mesh.Faces.AddFace(fidx[0], fidx[1], fidx[2])
+                    elif len(fidx) == 4:
+                        mesh.Faces.AddFace(fidx[0], fidx[1], fidx[2], fidx[3])
+                    elif len(fidx) > 4:
+                        for k in range(1, len(fidx) - 1):
+                            mesh.Faces.AddFace(fidx[0], fidx[k], fidx[k + 1])
+        if mesh.Vertices.Count == 0 or mesh.Faces.Count == 0:
+            return None
+        mesh.Normals.ComputeNormals()
+        mesh.Compact()
+        return mesh
+
+    def import_file(self, file_path, layer_path=None, user_text=None):
+        import os
+        if not file_path or not os.path.exists(file_path):
+            raise ValueError('Import file not found: ' + str(file_path))
+
+        before_ids = set(o.Id for o in doc.Objects if o is not None and not o.IsDeleted)
+        ext = os.path.splitext(file_path)[1].lower()
+
+        if ext == '.3dm':
+            f3dm = Rhino.FileIO.File3dm.Read(file_path)
+            if f3dm is not None:
+                for fo in f3dm.Objects:
+                    if fo is not None and fo.Geometry is not None:
+                        attr = fo.Attributes.Duplicate() if fo.Attributes is not None else Rhino.DocObjects.ObjectAttributes()
+                        doc.Objects.Add(fo.Geometry, attr)
+                f3dm.Dispose()
+        elif ext == '.obj':
+            imported_via_api = False
+            try:
+                ro = Rhino.FileIO.FileReadOptions()
+                ro.ImportMode = True
+                ro.BatchMode = True
+                ro.ScaleGeometry = True
+                fopt = Rhino.FileIO.FileObjReadOptions(ro)
+                fopt.IgnoreTextures = True
+                imported_via_api = bool(Rhino.FileIO.FileObj.Read(file_path, doc, fopt))
+            except Exception:
+                imported_via_api = False
+
+            new_check = [o for o in doc.Objects if o is not None and not o.IsDeleted and o.Id not in before_ids]
+            if not imported_via_api or len(new_check) == 0:
+                mm_scale = Rhino.RhinoMath.UnitScale(Rhino.UnitSystem.Millimeters, doc.ModelUnitSystem)
+                mesh = self._parse_obj_fallback(file_path, mm_scale)
+                if mesh is not None:
+                    doc.Objects.AddMesh(mesh)
+        else:
+            ro = Rhino.FileIO.FileReadOptions()
+            ro.ImportMode = True
+            ro.BatchMode = True
+            ro.ScaleGeometry = True
+            ok = Rhino.RhinoDoc.ReadFile(file_path, ro)
+            if not ok:
+                raise RuntimeError('RhinoDoc.ReadFile could not import: ' + str(file_path))
+
+        new_objs = [o for o in doc.Objects if o is not None and not o.IsDeleted and o.Id not in before_ids]
+        lyr_idx = self._ensure_layer(layer_path) if layer_path else -1
+        out_guids = []
+        for o in new_objs:
+            changed = False
+            if lyr_idx >= 0 and o.Attributes.LayerIndex != lyr_idx:
+                o.Attributes.LayerIndex = lyr_idx
+                changed = True
+            if user_text:
+                for k, v in user_text.items():
+                    if k and v is not None:
+                        o.Attributes.SetUserString(str(k), str(v))
+                        changed = True
+            if changed:
+                o.CommitChanges()
+            out_guids.append(str(o.Id))
+        return out_guids
+
+    def import_bridge_manifest(self, manifest_path, default_layer='Revit_Bridge'):
+        import json, os
+        if not manifest_path or not os.path.exists(manifest_path):
+            raise ValueError('Manifest not found: ' + str(manifest_path))
+
+        with open(manifest_path, 'r') as fp:
+            mf = json.load(fp)
+
+        base_dir = os.path.dirname(manifest_path)
+        items = mf.get('items') or []
+        seen_files = set()
+        imported_guids = []
+        per_file_counts = {}
+        errors = []
+        overall_bb = rg.BoundingBox.Unset
+
+        def _resolve_path(it):
+            for key in ('satFilePath', 'objFilePath', 'filePath', 'artifactPath'):
+                cand = it.get(key)
+                if cand:
+                    full = cand if os.path.isabs(cand) else os.path.join(base_dir, cand)
+                    if os.path.exists(full):
+                        return full
+            eid = it.get('bimRevitElementId') or it.get('revitElementId') or it.get('elementId') or it.get('bimSyncId')
+            if eid:
+                for ext in ('.sat', '.obj', '.3dm'):
+                    c1 = os.path.join(base_dir, 'elem_' + str(eid) + ext)
+                    if os.path.exists(c1):
+                        return c1
+            return None
+
+        for it in items:
+            fpath = _resolve_path(it)
+            if not fpath:
+                continue
+            norm = os.path.normcase(os.path.abspath(fpath))
+            if norm in seen_files:
+                continue
+            seen_files.add(norm)
+
+            cat = it.get('bimCategory') or it.get('category') or 'Elements'
+            layer = it.get('layerFullPath') or (default_layer + '::' + str(cat))
+            ut = {}
+            raw_ut = it.get('userText')
+            if isinstance(raw_ut, dict):
+                for uk, uv in raw_ut.items():
+                    if uk and uv is not None:
+                        ut[str(uk)] = str(uv)
+            for mk, uk in (('bimSyncId', 'BIM_SyncId'), ('bimRevitElementId', 'BIM_RevitElementId'), ('bimRevitUniqueId', 'BIM_RevitUniqueId'), ('bimCategory', 'BIM_Category'), ('bimLevel', 'BIM_Level'), ('bimFamily', 'BIM_Family'), ('bimType', 'BIM_Type'), ('objectName', 'BIM_Name')):
+                val = it.get(mk)
+                if val is not None and str(val).strip():
+                    ut[uk] = str(val)
+
+            try:
+                guids = self.import_file(fpath, layer, ut)
+                per_file_counts[os.path.basename(fpath)] = len(guids)
+                for g_str in guids:
+                    imported_guids.append(g_str)
+                    ro = doc.Objects.FindId(System.Guid.Parse(g_str))
+                    if ro is not None and ro.Geometry is not None:
+                        bb = ro.Geometry.GetBoundingBox(True)
+                        if bb.IsValid:
+                            overall_bb = rg.BoundingBox.Union(overall_bb, bb) if overall_bb.IsValid else bb
+            except Exception as ex:
+                errors.append(os.path.basename(fpath) + ': ' + str(ex))
+
+        doc.Views.Redraw()
+        return {
+            'importedCount': len(imported_guids),
+            'importedGuids': imported_guids,
+            'perFileCounts': per_file_counts,
+            'boundsMin': [round(overall_bb.Min.X, 2), round(overall_bb.Min.Y, 2), round(overall_bb.Min.Z, 2)] if overall_bb.IsValid else None,
+            'boundsMax': [round(overall_bb.Max.X, 2), round(overall_bb.Max.Y, 2), round(overall_bb.Max.Z, 2)] if overall_bb.IsValid else None,
+            'errors': errors
+        }
+
 mh = _MantisHelpers()
 ";
         }

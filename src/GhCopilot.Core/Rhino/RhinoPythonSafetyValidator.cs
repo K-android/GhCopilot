@@ -42,7 +42,9 @@ namespace GhCopilot.Core.Rhino
             (new Regex(@"\.\s*(?:Undo|Redo|BeginUndoRecord|EndUndoRecord|ClearUndoRecords)\s*\(|\bUndoRecordingEnabled\b", RegexOptions.IgnoreCase | RegexOptions.Compiled),
                 "Manipulating Rhino's undo/redo stack (Undo/Redo/BeginUndoRecord/EndUndoRecord/ClearUndoRecords/UndoRecordingEnabled) inside generated scripts is blocked — Mantis manages Rhino command undo automatically."),
             (new Regex(@"\b(?:RhinoApp\s*\.\s*RunScript|rs\s*\.\s*Command)\s*\([^)]*(?:_?Undo|_?Redo|ClearUndo)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-                "Running Rhino Undo/Redo command macros inside generated scripts is blocked — Mantis manages undo automatically.")
+                "Running Rhino Undo/Redo command macros inside generated scripts is blocked — Mantis manages undo automatically."),
+            (new Regex(@"\b(?:RhinoApp\s*\.\s*RunScript|rs\s*\.\s*Command)\s*\([^)]*(?:_-?Import|_-?Insert|_-?Open|_-?Attach|\bImport\b)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+                "Running Rhino Import/Insert/Open command macros via RunScript/rs.Command is blocked because interactive format option prompts (such as 'Choose OBJ option') deadlock Rhino's UI thread. Use the built-in headless helpers mh.import_file(path, layer_path, user_text) or mh.import_bridge_manifest(manifest_path) instead.")
         };
 
         public static RhinoPythonValidationResult Validate(string? code)
