@@ -1224,6 +1224,7 @@ namespace GhCopilot.Tests
             Assert.Contains("def safe_replace(", preamble);
             Assert.Contains("def import_file(", preamble);
             Assert.Contains("def import_bridge_manifest(", preamble);
+            Assert.Contains("importedCurveCount", preamble);
             Assert.Contains("def _parse_obj_fallback(", preamble);
         }
 

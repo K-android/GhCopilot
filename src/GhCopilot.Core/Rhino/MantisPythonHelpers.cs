@@ -714,11 +714,51 @@ class _MantisHelpers(object):
             except Exception as ex:
                 errors.append(os.path.basename(fpath) + ': ' + str(ex))
 
+        # Import any 2D/3D curves embedded in manifest items (Detail Items, Lines, Annotations, ModelCurves)
+        mm_scale = Rhino.RhinoMath.UnitScale(Rhino.UnitSystem.Millimeters, doc.ModelUnitSystem)
+        curve_count = 0
+        for it in items:
+            raw_curves = it.get('curves')
+            if not raw_curves:
+                continue
+            cat = it.get('bimCategory') or it.get('category') or 'Curves'
+            layer = it.get('layerFullPath') or (default_layer + '::' + str(cat))
+            lyr_idx = self._ensure_layer(layer)
+            ut = {}
+            for mk, uk in (('bimSyncId', 'BIM_SyncId'), ('bimRevitElementId', 'BIM_RevitElementId'), ('bimRevitUniqueId', 'BIM_RevitUniqueId'), ('bimCategory', 'BIM_Category'), ('bimLevel', 'BIM_Level'), ('bimFamily', 'BIM_Family'), ('bimType', 'BIM_Type'), ('objectName', 'BIM_Name')):
+                val = it.get(mk)
+                if val is not None and str(val).strip():
+                    ut[uk] = str(val)
+            for pts in raw_curves:
+                if not pts or len(pts) < 2:
+                    continue
+                try:
+                    rh_pts = [rg.Point3d(float(p[0]) * mm_scale, float(p[1]) * mm_scale, float(p[2]) * mm_scale) for p in pts]
+                    plc = rg.PolylineCurve(rh_pts)
+                    if plc is not None and plc.IsValid:
+                        gid = doc.Objects.AddCurve(plc)
+                        if gid != System.Guid.Empty:
+                            ro = doc.Objects.FindId(gid)
+                            if ro is not None:
+                                if lyr_idx >= 0:
+                                    ro.Attributes.LayerIndex = lyr_idx
+                                for uk, uv in ut.items():
+                                    ro.Attributes.SetUserString(uk, uv)
+                                ro.CommitChanges()
+                                bb = ro.Geometry.GetBoundingBox(True)
+                                if bb.IsValid:
+                                    overall_bb = rg.BoundingBox.Union(overall_bb, bb) if overall_bb.IsValid else bb
+                            imported_guids.append(str(gid))
+                            curve_count += 1
+                except Exception as cex:
+                    errors.append('curve: ' + str(cex))
+
         doc.Views.Redraw()
         return {
             'importedCount': len(imported_guids),
             'importedGuids': imported_guids,
             'perFileCounts': per_file_counts,
+            'importedCurveCount': curve_count,
             'boundsMin': [round(overall_bb.Min.X, 2), round(overall_bb.Min.Y, 2), round(overall_bb.Min.Z, 2)] if overall_bb.IsValid else None,
             'boundsMax': [round(overall_bb.Max.X, 2), round(overall_bb.Max.Y, 2), round(overall_bb.Max.Z, 2)] if overall_bb.IsValid else None,
             'errors': errors
