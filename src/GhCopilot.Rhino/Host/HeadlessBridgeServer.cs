@@ -856,6 +856,64 @@ namespace GhCopilot.Rhino.Host
                 };
             }
 
+            if (requestedModeNorm == "pipeline_rhino_python")
+            {
+                string pyCode = string.Empty;
+                string pyDesc = "DEX Pipeline Rhino Python";
+                bool rollbackOnInvalid = true;
+                try
+                {
+                    using JsonDocument pDoc = JsonDocument.Parse(request.Prompt);
+                    JsonElement root = pDoc.RootElement;
+                    if (root.TryGetProperty("code", out JsonElement cEl)) pyCode = cEl.GetString() ?? string.Empty;
+                    if (root.TryGetProperty("description", out JsonElement dEl)) pyDesc = dEl.GetString() ?? pyDesc;
+                    if (root.TryGetProperty("rollbackOnInvalid", out JsonElement rEl) && rEl.ValueKind == JsonValueKind.False)
+                        rollbackOnInvalid = false;
+                }
+                catch { pyCode = request.Prompt ?? string.Empty; }
+
+                RhinoPythonRunResult pyRes = new RhinoPythonRunResult { Ok = false, Error = "Rhino Python code is empty." };
+                if (!string.IsNullOrWhiteSpace(pyCode))
+                {
+                    RhinoApp.InvokeOnUiThread((Action)(() =>
+                    {
+                        pyRes = RhinoCommandScope.ExecuteInRhinoCommand(doc =>
+                            RhinoPythonScriptRunner.Execute(doc, pyCode, pyDesc, rollbackOnInvalid));
+                    }));
+                }
+
+                var createdStrIds = new System.Collections.Generic.List<string>();
+                if (pyRes.CreatedIds != null)
+                {
+                    foreach (Guid g in pyRes.CreatedIds)
+                        createdStrIds.Add(g.ToString());
+                }
+
+                string pyJson = JsonSerializer.Serialize(new
+                {
+                    ok = pyRes.Ok,
+                    summary = pyRes.Ok
+                        ? (!string.IsNullOrWhiteSpace(pyRes.Stdout) ? pyRes.Stdout.Trim() : $"Executed Rhino Python (created {pyRes.CreatedCount}, modified {pyRes.ModifiedCount})")
+                        : (pyRes.Error ?? "Rhino Python failed."),
+                    stdout = pyRes.Stdout ?? string.Empty,
+                    error = pyRes.Error ?? string.Empty,
+                    createdCount = pyRes.CreatedCount,
+                    modifiedCount = pyRes.ModifiedCount,
+                    createdObjectIds = createdStrIds
+                });
+                return new HeadlessPromptResponse
+                {
+                    Status = pyRes.Ok ? "ok" : "error",
+                    Summary = pyJson,
+                    Explanation = pyRes.Stdout ?? string.Empty,
+                    ObjectsCreated = pyRes.CreatedCount,
+                    ObjectsModified = pyRes.ModifiedCount,
+                    CreatedObjectIds = createdStrIds,
+                    Errors = string.IsNullOrWhiteSpace(pyRes.Error) ? new System.Collections.Generic.List<string>() : new System.Collections.Generic.List<string> { pyRes.Error! },
+                    Host = host
+                };
+            }
+
             if (requestedModeNorm == "grant_path_permission")
             {
                 bool granted = false;
