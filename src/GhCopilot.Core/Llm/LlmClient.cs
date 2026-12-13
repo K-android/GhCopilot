@@ -476,7 +476,8 @@ namespace GhCopilot.Core.Llm
             string provider = "Gemini",
             string? customEndpointUrl = null,
             Action<string>? onTextDelta = null,
-            Action<string>? onStatusNotice = null)
+            Action<string>? onStatusNotice = null,
+            string? reasoningEffortOverride = null)
         {
             string cleanKey = SanitizeApiKey(apiKey);
             ValidateKeyAndModel(cleanKey, modelId, out string normalizedModel);
@@ -498,7 +499,8 @@ namespace GhCopilot.Core.Llm
                         effectiveTimeout,
                         targetEndpoint,
                         cancellationToken,
-                        onStatusNotice);
+                        onStatusNotice,
+                        reasoningEffortOverride);
                 }
                 if (targetProvider == "OpenAI")
                 {
@@ -511,7 +513,8 @@ namespace GhCopilot.Core.Llm
                         effectiveTimeout,
                         targetEndpoint,
                         cancellationToken,
-                        onStatusNotice);
+                        onStatusNotice,
+                        reasoningEffortOverride);
                 }
                 return SendGeminiToolTurnAsync(
                     targetKey,
@@ -523,7 +526,8 @@ namespace GhCopilot.Core.Llm
                     targetEndpoint,
                     cancellationToken,
                     onTextDelta,
-                    onStatusNotice);
+                    onStatusNotice,
+                    reasoningEffortOverride);
             }
 
             string effectiveProvider = normalizedProvider;
@@ -649,7 +653,8 @@ namespace GhCopilot.Core.Llm
             string? customEndpointUrl,
             CancellationToken cancellationToken,
             Action<string>? onTextDelta = null,
-            Action<string>? onStatusNotice = null)
+            Action<string>? onStatusNotice = null,
+            string? reasoningEffortOverride = null)
         {
             string baseEndpoint = string.IsNullOrWhiteSpace(customEndpointUrl) ? _baseUrl : customEndpointUrl!.TrimEnd('/');
             string url = $"{baseEndpoint}/models/{Uri.EscapeDataString(normalizedModelId)}:generateContent";
@@ -767,7 +772,7 @@ namespace GhCopilot.Core.Llm
                 }
 
                 bool hasRecentErr = HasRecentToolError(messages);
-                var effortProfile = ResolveEffortProfile(normalizedModelId, hasRecentErr);
+                var effortProfile = ResolveEffortProfile(normalizedModelId, hasRecentErr, reasoningEffortOverride);
                 bool useThinkingCap = SupportsGeminiThinkingBudget(normalizedModelId);
                 int thinkingBudget = useThinkingCap ? effortProfile.GeminiThinkingBudget : 0;
 
@@ -939,7 +944,8 @@ namespace GhCopilot.Core.Llm
             TimeSpan timeout,
             string? customEndpointUrl,
             CancellationToken cancellationToken,
-            Action<string>? onStatusNotice = null)
+            Action<string>? onStatusNotice = null,
+            string? reasoningEffortOverride = null)
         {
             string baseEndpoint = string.IsNullOrWhiteSpace(customEndpointUrl) ? AnthropicBaseUrl : customEndpointUrl!.TrimEnd('/');
             string url = $"{baseEndpoint}/messages";
@@ -1081,7 +1087,7 @@ namespace GhCopilot.Core.Llm
                     });
                 }
 
-                var effortProfile = ResolveEffortProfile(normalizedModelId, HasRecentToolError(messages));
+                var effortProfile = ResolveEffortProfile(normalizedModelId, HasRecentToolError(messages), reasoningEffortOverride);
                 object systemPayload = string.IsNullOrWhiteSpace(systemInstruction)
                     ? (object)string.Empty
                     : new[]
@@ -1104,6 +1110,12 @@ namespace GhCopilot.Core.Llm
 
                 if (tools != null && tools.Count > 0)
                 {
+                    int staticBreakpointIdx = -1;
+                    for (int ti = 0; ti < tools.Count - 1; ti++)
+                    {
+                        if (tools[ti].CacheBreakpoint) staticBreakpointIdx = ti;
+                    }
+
                     var decls = new List<Dictionary<string, object>>(tools.Count);
                     for (int ti = 0; ti < tools.Count; ti++)
                     {
@@ -1114,7 +1126,7 @@ namespace GhCopilot.Core.Llm
                             ["description"] = t.Description,
                             ["input_schema"] = CloneJsonObjectOrEmpty(t.ParametersSchemaJson, tempDocs)
                         };
-                        if (ti == tools.Count - 1)
+                        if (ti == staticBreakpointIdx || ti == tools.Count - 1)
                         {
                             td["cache_control"] = new Dictionary<string, object> { ["type"] = "ephemeral" };
                         }
@@ -1192,7 +1204,8 @@ namespace GhCopilot.Core.Llm
             TimeSpan timeout,
             string? customEndpointUrl,
             CancellationToken cancellationToken,
-            Action<string>? onStatusNotice = null)
+            Action<string>? onStatusNotice = null,
+            string? reasoningEffortOverride = null)
         {
             string baseEndpoint = string.IsNullOrWhiteSpace(customEndpointUrl) ? OpenAiBaseUrl : customEndpointUrl!.TrimEnd('/');
             string url = $"{baseEndpoint}/chat/completions";
@@ -1283,7 +1296,7 @@ namespace GhCopilot.Core.Llm
                     }
                 }
 
-                var effortProfile = ResolveEffortProfile(normalizedModelId, HasRecentToolError(messages));
+                var effortProfile = ResolveEffortProfile(normalizedModelId, HasRecentToolError(messages), reasoningEffortOverride);
                 var payload = new Dictionary<string, object>
                 {
                     ["model"] = normalizedModelId,
@@ -2504,6 +2517,26 @@ namespace GhCopilot.Core.Llm
                 }
             }
             return false;
+        }
+
+        /// <summary>
+        /// Splits reasoning effort by turn: upgrades Turn-1 planning from "low" to "medium"
+        /// (preserving "high" when configured), and drops Turns 2+ execution to "low" unless recovering from a tool error.
+        /// </summary>
+        public static string ResolveTurnReasoningEffort(
+            string? normalizedModelId,
+            int turnNumber,
+            bool hasRecentError = false)
+        {
+            string configured = Settings.AppSettings.Load().GetEffortForModel(normalizedModelId);
+            if (turnNumber <= 1)
+            {
+                return string.Equals(configured, "high", StringComparison.OrdinalIgnoreCase)
+                    ? "high"
+                    : "medium";
+            }
+
+            return hasRecentError ? "medium" : "low";
         }
 
         public static (string Effort, int GeminiThinkingBudget, int ToolMaxOutputTokens, int GraphMaxOutputTokens, string OpenAiReasoningEffort) ResolveEffortProfile(

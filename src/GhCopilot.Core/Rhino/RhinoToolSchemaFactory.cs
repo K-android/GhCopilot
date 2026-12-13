@@ -153,6 +153,160 @@ namespace GhCopilot.Core.Rhino
             PropertyNameCaseInsensitive = true
         };
 
+        public enum RhinoIntentBucket
+        {
+            Inspect,
+            Model,
+            Grasshopper,
+            Bridge,
+            Script
+        }
+
+        private static readonly string[] StaticUniversalToolNames =
+        {
+            ToolInspectRhinoScene,
+            ToolInspectRhinoSelection,
+            ToolAskUserOptions,
+            ToolFinishWithResponse,
+            ToolReadKnowledgeSkill
+        };
+
+        private static readonly Dictionary<RhinoIntentBucket, string[]> BucketSpecificToolNames = new Dictionary<RhinoIntentBucket, string[]>
+        {
+            [RhinoIntentBucket.Inspect] = new[]
+            {
+                ToolCaptureGrasshopperCanvas,
+                ToolCaptureRhinoViewport,
+                ToolInspectBimSyncState,
+                ToolLookupRhinoApi,
+                ToolNavigateGrasshopperCanvas
+            },
+            [RhinoIntentBucket.Model] = new[]
+            {
+                ToolBuildFromImageSpec,
+                ToolCaptureRhinoViewport,
+                ToolCleanupRhinoModel,
+                ToolExecuteRhinoOps,
+                ToolRunRhinoPython,
+                ToolSaveLiveScript
+            },
+            [RhinoIntentBucket.Grasshopper] = new[]
+            {
+                ToolBakeGrasshopperToRhino,
+                ToolCaptureGrasshopperCanvas,
+                ToolNavigateGrasshopperCanvas,
+                ToolOrganizeGrasshopperCanvas,
+                ToolRunRhinoPython,
+                ToolSaveLiveScript
+            },
+            [RhinoIntentBucket.Bridge] = new[]
+            {
+                ToolCaptureRhinoViewport,
+                ToolExecuteRhinoOps,
+                ToolHandoffToArchie,
+                ToolInspectBimSyncState,
+                ToolRunRhinoPython
+            },
+            [RhinoIntentBucket.Script] = new[]
+            {
+                ToolCaptureRhinoViewport,
+                ToolExecuteRhinoOps,
+                ToolLookupRhinoApi,
+                ToolRunRhinoPython,
+                ToolSaveLiveScript
+            }
+        };
+
+        private static readonly Dictionary<string, string> ToolDisambiguationNotes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [ToolExecuteRhinoOps] = " USE WHEN: Standard primitive/curve/boolean/loft/layer ops suffice. DO NOT USE WHEN: Complex custom math, array-on-surface-normal frames, or multi-step conditionals are needed (use run_rhino_python instead). PREREQUISITE: Call inspect_rhino_selection first if user says 'this' or 'selected'.",
+            [ToolRunRhinoPython] = " USE WHEN: Writing custom RhinoCommon logic, hollowing breps, arraying along curves, or headless Bridge import/export. DO NOT USE WHEN: User only wants to organize/bake an open Grasshopper canvas (use organize_grasshopper_canvas / bake_grasshopper_to_rhino).",
+            [ToolBakeGrasshopperToRhino] = " USE WHEN: Baking existing Grasshopper outputs into RhinoDoc layers. DO NOT USE WHEN: Modeling directly in Rhino without an open GH definition (use run_rhino_python).",
+            [ToolCleanupRhinoModel] = " USE WHEN: Auditing or cleaning duplicates, slivers, open Breps, or Default-layer clutter. DO NOT USE WHEN: Exporting/importing Bridge manifests.",
+            [ToolOrganizeGrasshopperCanvas] = " USE WHEN: Grouping, tidying, or locking components on the open Grasshopper canvas. DO NOT USE WHEN: Baking geometry (use bake_grasshopper_to_rhino).",
+            [ToolNavigateGrasshopperCanvas] = " USE WHEN: Finding/focusing groups, doors, or errors on an open Grasshopper canvas. DO NOT USE WHEN: Inspecting 3D RhinoDoc objects (use inspect_rhino_scene).",
+            [ToolBuildFromImageSpec] = " USE WHEN: Reconstructing massing/facade primitives from an attached photo or elevation sketch. DO NOT USE WHEN: Editing already-modeled Rhino geometry.",
+            [ToolSaveLiveScript] = " USE WHEN: Creating a reusable parametric script with interactive sliders stored in .3dm UserText. DO NOT USE WHEN: Running a one-off inspection or Bridge import.",
+            [ToolHandoffToArchie] = " USE WHEN: Reporting completed Bridge inspection, verified export artifacts, or staged Revit->Rhino approval back to Archie. PREREQUISITE: Ensure manifest/files actually exist in BRIDGE_EXCHANGE_DIR before setting readyForRhinoApproval=true.",
+            [ToolAskUserOptions] = " USE WHEN: Target geometry, dimensions/spacing, layer, or execution mode (Rhino 3D vs GH vs Script) is ambiguous. DO NOT USE WHEN: User explicitly says 'use defaults' or '<ActiveContext>' already resolves the target."
+        };
+
+        public static RhinoIntentBucket ClassifyIntent(string? prompt, bool isBridgeMode = false)
+        {
+            if (isBridgeMode) return RhinoIntentBucket.Bridge;
+            string p = (prompt ?? string.Empty).ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(p)) return RhinoIntentBucket.Model;
+
+            int scoreBridge = 0, scoreGh = 0, scoreInspect = 0, scoreScript = 0, scoreModel = 0;
+            foreach (var kw in new[] { "bridge", "revit", "archie", "manifest", "r2r", "sat", "bim_sync", "exchange" })
+                if (p.Contains(kw)) scoreBridge += 3;
+            foreach (var kw in new[] { "grasshopper", "gh ", ".gh", "canvas", "bake", "component", "slider", "wire", "group", "door" })
+                if (p.Contains(kw)) scoreGh += 3;
+            foreach (var kw in new[] { "inspect", "audit", "check", "what is", "how many", "list", "measure", "bounds", "unit", "status", "screenshot", "capture", "explain" })
+                if (p.Contains(kw)) scoreInspect += 2;
+            foreach (var kw in new[] { "script", "python", "rhinocommon", "hollow", "array", "normal", "parallel transport", "live script", "centerline", "loop", "code" })
+                if (p.Contains(kw)) scoreScript += 3;
+            foreach (var kw in new[] { "create", "build", "make", "extrude", "loft", "sweep", "boolean", "move", "rotate", "scale", "clean", "tidy", "sliver", "image", "photo", "sketch" })
+                if (p.Contains(kw)) scoreModel += 2;
+
+            int best = scoreModel;
+            var winner = RhinoIntentBucket.Model;
+            if (scoreBridge > best) { best = scoreBridge; winner = RhinoIntentBucket.Bridge; }
+            if (scoreGh > best) { best = scoreGh; winner = RhinoIntentBucket.Grasshopper; }
+            if (scoreScript > best) { best = scoreScript; winner = RhinoIntentBucket.Script; }
+            if (scoreInspect > best) { winner = RhinoIntentBucket.Inspect; }
+            return winner;
+        }
+
+        public static List<LlmToolDeclaration> BuildBucketedToolDeclarations(
+            string? prompt,
+            bool isBridgeMode = false,
+            bool readOnlyBridge = false,
+            bool learnMode = false)
+        {
+            if (learnMode) return BuildReadOnlyLearnToolDeclarations();
+
+            if (isBridgeMode)
+            {
+                var bridgeAll = BuildBridgeToolDeclarations(readOnlyBridge);
+                var orderedBridge = new List<LlmToolDeclaration>(bridgeAll.Count);
+                var seenBridge = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string sName in StaticUniversalToolNames)
+                {
+                    var m = bridgeAll.FirstOrDefault(d => string.Equals(d.Name, sName, StringComparison.OrdinalIgnoreCase));
+                    if (m != null && seenBridge.Add(m.Name)) orderedBridge.Add(m);
+                }
+                if (orderedBridge.Count > 0) orderedBridge[orderedBridge.Count - 1].CacheBreakpoint = true;
+                foreach (var rem in bridgeAll.Where(d => !seenBridge.Contains(d.Name)).OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase))
+                    orderedBridge.Add(rem);
+                return orderedBridge;
+            }
+
+            var all = BuildToolDeclarations();
+            var byName = all.ToDictionary(d => d.Name, StringComparer.OrdinalIgnoreCase);
+            var bucket = ClassifyIntent(prompt, false);
+
+            var result = new List<LlmToolDeclaration>();
+            var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string sName in StaticUniversalToolNames)
+            {
+                if (byName.TryGetValue(sName, out var d) && added.Add(d.Name))
+                    result.Add(d);
+            }
+            if (result.Count > 0)
+                result[result.Count - 1].CacheBreakpoint = true;
+
+            if (BucketSpecificToolNames.TryGetValue(bucket, out string[]? bucketOps))
+            {
+                foreach (string bName in bucketOps.OrderBy(n => n, StringComparer.OrdinalIgnoreCase))
+                {
+                    if (byName.TryGetValue(bName, out var d) && added.Add(d.Name))
+                        result.Add(d);
+                }
+            }
+            return result;
+        }
+
         public static List<LlmToolDeclaration> BuildReadOnlyLearnToolDeclarations()
         {
             return BuildToolDeclarations()
@@ -224,7 +378,7 @@ namespace GhCopilot.Core.Rhino
 
         public static List<LlmToolDeclaration> BuildToolDeclarations()
         {
-            return new List<LlmToolDeclaration>
+            var decls = new List<LlmToolDeclaration>
             {
                 new LlmToolDeclaration
                 {
@@ -704,6 +858,15 @@ namespace GhCopilot.Core.Rhino
                     })
                 }
             };
+            foreach (LlmToolDeclaration decl in decls)
+            {
+                if (ToolDisambiguationNotes.TryGetValue(decl.Name, out string? note) &&
+                    decl.Description.IndexOf("USE WHEN:", StringComparison.Ordinal) < 0)
+                {
+                    decl.Description += note;
+                }
+            }
+            return decls;
         }
 
         private static string BuildExecuteRhinoOpsSchemaJson()

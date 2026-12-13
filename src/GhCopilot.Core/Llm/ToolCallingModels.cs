@@ -8,6 +8,7 @@ namespace GhCopilot.Core.Llm
         public string Name { get; set; } = string.Empty;
         public string Description { get; set; } = string.Empty;
         public string ParametersSchemaJson { get; set; } = "{\"type\":\"object\",\"properties\":{}}";
+        public bool CacheBreakpoint { get; set; }
     }
 
     public sealed class LlmToolCall

@@ -804,11 +804,11 @@ namespace GhCopilot.Rhino.Host
             bool isBridgeWrite = string.Equals(bridgeMode, "bridge_write", StringComparison.OrdinalIgnoreCase);
             bool isBridgeMode = isBridgeRead || isBridgeWrite;
 
-            List<LlmToolDeclaration> nativeTools = isBridgeMode
-                ? RhinoToolSchemaFactory.BuildBridgeToolDeclarations(readOnlyBridge: isBridgeRead)
-                : (learnMode
-                    ? RhinoToolSchemaFactory.BuildReadOnlyLearnToolDeclarations()
-                    : RhinoToolSchemaFactory.BuildToolDeclarations());
+            List<LlmToolDeclaration> nativeTools = RhinoToolSchemaFactory.BuildBucketedToolDeclarations(
+                effectiveUser,
+                isBridgeMode: isBridgeMode,
+                readOnlyBridge: isBridgeRead,
+                learnMode: learnMode);
             List<LlmToolDeclaration> mcpTools = (learnMode || isBridgeRead)
                 ? new List<LlmToolDeclaration>()
                 : await _mcpManager
@@ -843,13 +843,14 @@ namespace GhCopilot.Rhino.Host
                             : $"🔍 Loaded {nativeTools.Count} Mantis tool(s)..."))));
 
             string systemPrompt = BuildNativeToolLoopSystem(mcpTools.Count > 0, learnMode, bridgeMode);
-            string initialPayload = RhinoPromptBuilder.BuildPayload(Session, beforeSnapshot, effectiveUser, lastCreated);
+            string activeContextHeader = BuildCompactActiveContextHeader(beforeSnapshot);
+            string initialPayload = activeContextHeader + "\n" + RhinoPromptBuilder.BuildPayload(Session, beforeSnapshot, effectiveUser, lastCreated);
             if (effectiveUser.IndexOf("[PROVEN RHINO/GH KNOWLEDGE SKILLS", StringComparison.OrdinalIgnoreCase) < 0)
             {
-                List<RhinoKnowledgeEntry> matchedKnowledge = RhinoKnowledgePack.RetrieveTopK(effectiveUser, topK: 3);
+                List<RhinoKnowledgeEntry> matchedKnowledge = RhinoKnowledgePack.RetrieveTopK(effectiveUser, topK: 2);
                 if (matchedKnowledge.Count > 0)
                 {
-                    initialPayload += "\n\n" + RhinoKnowledgePack.FormatForPrompt(matchedKnowledge);
+                    initialPayload += "\n\n" + RhinoKnowledgePack.FormatCompactRulesForPrompt(matchedKnowledge, maxEntries: 2);
                 }
             }
             string userPrefsPrompt = UserPreferencesSkillStore.FormatForPrompt();
@@ -935,6 +936,8 @@ namespace GhCopilot.Rhino.Host
                 try
                 {
                     LlmMessageCompactor.CompactInPlace(messages, keepRecentMessages: 6, maxOldToolJsonChars: 900, compactTriggerChars: 24000);
+                    bool hasRecentErr = messages.Count > 0 && messages[messages.Count - 1].ToolResults != null && messages[messages.Count - 1].ToolResults.Any(tr => tr.IsError);
+                    string turnEffort = LlmClient.ResolveTurnReasoningEffort(settings.ModelId, turn, hasRecentErr);
                     turnResult = await _llmClient.GenerateToolTurnAsync(
                         apiKey,
                         settings.ModelId,
@@ -962,7 +965,8 @@ namespace GhCopilot.Rhino.Host
                             if (shouldFlush)
                                 ReportStage("🧠 Thought: " + snapshot);
                         },
-                        onStatusNotice: msg => ReportStage("⏳ " + msg)).ConfigureAwait(false);
+                        onStatusNotice: msg => ReportStage("⏳ " + msg),
+                        reasoningEffortOverride: turnEffort).ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(turnResult.FallbackNotice))
                     {
                         allNotes.Add(turnResult.FallbackNotice);
@@ -2411,9 +2415,9 @@ namespace GhCopilot.Rhino.Host
 
             return baseDoc + "\n\nNATIVE TOOL CALLING WORKFLOW (GROUND -> PLAN -> EXECUTE -> VISUAL VERIFY):\n" +
                 "1. GROUND FIRST (NEVER GUESS): Whenever the user mentions existing geometry ('this roof', 'these walls', 'selected', 'protruding', 'trim', 'cut', 'fix', 'align', or attaches a screenshot), call 'inspect_rhino_selection' FIRST. It returns exact selected GUIDs, solid/open Brep status, layers, bounding boxes, AND nearby/overlapping objects with spatial relation tags (extends_above_selection_z, extends_outside_selection_xy, intersects_selection_bbox). Use 'inspect_bim_sync_state' whenever checking or stamping Rhino <-> Revit BIM round-trip metadata (BIM_SyncId, BIM_Category, BIM_Level, BIM_GeometryHash). Use 'inspect_rhino_scene' for broader document metadata. Call 'read_knowledge_skill(slugOrId, filePath)' whenever a matched skill lists reference markdown guides.\n" +
-                "2. NEVER GUESS WHEN IN DOUBT — ALWAYS ASK ON VAGUE OR UNCLEAR PROMPTS: Even if you think you can infer what the user means, whenever a prompt is vague, underspecified, ambiguous, or missing key design/geometric parameters (e.g., unclear target object/selection, Rhino vs Grasshopper preference, missing dimensions/thickness/levels, style, or scope — and the user did NOT say 'assume dimensions', 'use defaults', or 'sample'), OR if it has 2+ materially different interpretations (e.g., nothing is selected when the user referenced selection, or multiple objects exist), ALWAYS pause and call 'ask_user_options' BEFORE mutating geometry with 2-4 crisp clickable choices (1..N + allowCustomAnswer=true). Conversely, only execute immediately when the user gave clear, unambiguous specs or explicitly said 'assume dimensions' / 'use defaults' / 'sample'.\n" +
+                "2. CONFIDENCE GATE & DISAMBIGUATION (NEVER GUESS): If target geometry, layer/host, units/dimensions, or execution mode (Rhino 3D vs Grasshopper vs Script) is not 100% explicit in <ActiveContext> or the user prompt (and the user did NOT say 'assume dimensions', 'use defaults', or 'sample'), OR if the request has 2+ materially different interpretations, you MUST call 'ask_user_options' on Turn 1 BEFORE mutating geometry with 2-5 crisp clickable choices (1..N + allowCustomAnswer=true). Conversely, execute immediately when specs are explicit.\n" +
                 "3. PICK THE RIGHT EXECUTION TOOL:\n" +
-                "   - Use 'execute_rhino_ops' for clean primitives, simple transforms, layers, naming, colors, viewport operations, AND standalone local file authoring/loading ('export_to_3dm', 'import_3dm', 'save_python_script', 'save_gh_file', 'open_gh_file'). When the user asks to save/export locally without a full path, omit filePath or pass just a filename to save safely into %LOCALAPPDATA%\\BIMCommandCenter\\exports\\.\n" +
+                "   - Use 'execute_rhino_ops' for clean primitives, simple transforms, layers, naming, colors, viewport operations, AND standalone local file authoring/loading ('export_to_3dm', 'import_3dm', 'save_python_script', 'save_gh_file', 'open_gh_file'). When the user asks to save/export locally without a full path, omit filePath or pass just a filename to save safely into %LOCALAPPDATA%\\DEX\\exports\\.\n" +
                 "   - Use 'build_from_image_spec' for rebuilding isolated hard-surface objects from attached reference images into editable primitives (box/cylinder/sphere/cone/pipe with absolute coordinates) — read 'image-to-rhino' skill references first and limit visual iterations to 2 passes.\n" +
                 "   - Use 'run_rhino_python' (RhinoCommon Python, undo-wrapped with auto-rollback) for ANY complex spatial/Boolean/trimming/splitting/containment task (such as trimming protruding walls to a curved or sloped roof Brep, clipping elements outside a roof footprint, capping planar holes on trimmed solids, or iterating over specific object GUIDs from 'inspect_rhino_selection'). Call 'lookup_rhino_api' before writing non-trivial RhinoCommon methods so signatures match the loaded Rhino version. In Python, 'doc' (RhinoDoc.ActiveDoc), 'Rhino', 'rg' (Rhino.Geometry), and 'sc' are pre-imported; use System.Guid.Parse(id_str) to fetch exact objects, always check Brep/Extrusion conversion via ToBrep(), keep original layers/attributes when replacing geometry (doc.Objects.Replace or AddBrep with obj.Attributes + Delete), never call doc.Undo(), doc.Redo(), or modify UndoRecordingEnabled inside Python scripts (Mantis wraps edits in native Rhino commands automatically), and print concise counts/diagnostics.\n" +
                 "     * FAR-FROM-ORIGIN & CURVED NURBS IN-MEMORY SANDBOX: Whenever 'inspect_rhino_selection' reports farFromOrigin=true OR when creating hollow sections / offsetting / running Booleans on curved multi-face NURBS Breps, NEVER run raw Brep.CreateOffsetBrep or 3D Booleans directly in world coordinates or on multiple curved Breps in one shot (they hang or time out). Instead: (1) first decode geometry topology quickly with mh.decode_brep(b) or pick fast Sweep1/annular joining (mh.make_hollow_rhs / mh.make_hollow_chs); (2) use mh.hollow_brep(b, thickness, open_ends=True), which automatically moves to (0,0,0), shells/offsets at origin, validates IsValid && IsSolid, and moves back.\n" +
@@ -2427,6 +2431,21 @@ namespace GhCopilot.Rhino.Host
                 "4. CLOSED-LOOP TOPOLOGY + VISUAL SELF-VERIFICATION: Inspect returned created/modified/deleted counts, stdout, invalidGeometryCount/openBrepCount, AND the attached post-edit viewport render (or call 'capture_rhino_viewport' with mode='current' or mode='framed_objects'). Visually confirm that the edit actually solved the problem (e.g. no protruding walls remain, cuts are clean). If anything looks wrong, rolled back, or left invalid/open geometry, diagnose why and fix it autonomously before finishing. Never stop mid-task expecting the user to type 'continue'." +
                 mcpHint + bridgeHint + "\n" +
                 "5. FINISH CLEANLY & SUGGEST NEXT MOVES: Once both topology and visual render look right, call 'finish_with_response' with a concise summary of what was inspected, modified, and verified (or 'ask_user_options' if a user decision is needed). When spatial orientation, path frames, cross-sections, or geometry layouts need visual clarity, include a clean inline ```svg``` diagram (using `<svg viewBox=\"0 0 640 320\" xmlns=\"http://www.w3.org/2000/svg\">...</svg>`). For open-ended modeling, parametric, cleanup, or multi-step tasks, also populate 'suggestedNextSteps' with 2-3 concrete, model-specific follow-up actions the user could run next (e.g. panelizing/thickening a surface, adding structural ribs, running model cleanup, baking to layers, or syncing to Revit). Omit 'suggestedNextSteps' for trivial single-fact lookups.";
+        }
+
+        private static string BuildCompactActiveContextHeader(RhinoViewportSnapshot? snap)
+        {
+            bool ghOpen = CopilotHostRegistry.GrasshopperBridge != null;
+            var obj = new Dictionary<string, object>
+            {
+                ["document"] = snap?.DocumentName ?? string.Empty,
+                ["units"] = snap?.ModelUnits ?? string.Empty,
+                ["activeView"] = snap?.ActiveViewName ?? string.Empty,
+                ["selectedCount"] = snap?.SelectedObjectCount ?? 0,
+                ["selectedTypes"] = snap?.SelectedCountsByType ?? new Dictionary<string, int>(),
+                ["grasshopperOpen"] = ghOpen
+            };
+            return "<ActiveContext>\n" + JsonSerializer.Serialize(obj) + "\n</ActiveContext>";
         }
 
         private static string FormatBridgeHandoffSummary(string argsJson, string fallbackText)

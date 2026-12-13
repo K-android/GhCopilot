@@ -1329,6 +1329,50 @@ namespace GhCopilot.Tests
             Assert.Contains(recent, e => e.HttpStatus == 503 && e.RawMessage == "Unit test capacity notice");
         }
 
+        [Fact]
+        public void ResolveTurnReasoningEffort_UpgradesTurn1AndDropsExecutionTurns()
+        {
+            string t1 = GhCopilot.Core.Llm.LlmClient.ResolveTurnReasoningEffort("gemini-4-hydrogen", turnNumber: 1, hasRecentError: false);
+            Assert.True(t1 == "medium" || t1 == "high", $"Expected Turn 1 effort >= medium, got '{t1}'");
+
+            string t2Ok = GhCopilot.Core.Llm.LlmClient.ResolveTurnReasoningEffort("gemini-4-hydrogen", turnNumber: 2, hasRecentError: false);
+            Assert.Equal("low", t2Ok);
+
+            string t2Err = GhCopilot.Core.Llm.LlmClient.ResolveTurnReasoningEffort("gemini-4-hydrogen", turnNumber: 2, hasRecentError: true);
+            Assert.Equal("medium", t2Err);
+        }
+
+        [Fact]
+        public void RhinoIntentRouter_BucketedTools_IncludeCacheBreakpointAndDisambiguation()
+        {
+            Assert.Equal(RhinoToolSchemaFactory.RhinoIntentBucket.Inspect, RhinoToolSchemaFactory.ClassifyIntent("audit and measure bounding box"));
+            Assert.Equal(RhinoToolSchemaFactory.RhinoIntentBucket.Model, RhinoToolSchemaFactory.ClassifyIntent("extrude a lofted facade roof"));
+            Assert.Equal(RhinoToolSchemaFactory.RhinoIntentBucket.Grasshopper, RhinoToolSchemaFactory.ClassifyIntent("bake grasshopper canvas groups"));
+            Assert.Equal(RhinoToolSchemaFactory.RhinoIntentBucket.Bridge, RhinoToolSchemaFactory.ClassifyIntent("send revit manifest over bridge", isBridgeMode: true));
+            Assert.Equal(RhinoToolSchemaFactory.RhinoIntentBucket.Script, RhinoToolSchemaFactory.ClassifyIntent("run python script with parallel transport normal"));
+
+            var bucketed = RhinoToolSchemaFactory.BuildBucketedToolDeclarations("bake grasshopper canvas groups");
+            int bpIdx = bucketed.FindLastIndex(d => d.CacheBreakpoint);
+            Assert.True(bpIdx >= 0 && bpIdx < bucketed.Count - 1, "Expected static prefix CacheBreakpoint before bucket tail.");
+
+            var tailNames = new List<string>();
+            for (int i = bpIdx + 1; i < bucketed.Count; i++)
+                tailNames.Add(bucketed[i].Name);
+            var sortedTail = new List<string>(tailNames);
+            sortedTail.Sort(StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(sortedTail, tailNames);
+
+            var all = RhinoToolSchemaFactory.BuildToolDeclarations();
+            var runPy = all.Find(d => d.Name == RhinoToolSchemaFactory.ToolRunRhinoPython);
+            Assert.NotNull(runPy);
+            Assert.Contains("USE WHEN:", runPy!.Description);
+            Assert.Contains("DO NOT USE WHEN:", runPy.Description);
+
+            var top2 = GhCopilot.Core.Rhino.RhinoKnowledgePack.RetrieveTopK("hollow brep origin", topK: 2);
+            string compact = GhCopilot.Core.Rhino.RhinoKnowledgePack.FormatCompactRulesForPrompt(top2, maxEntries: 2);
+            Assert.True(compact.Length < 900, $"Expected compact rules < 900 chars, got {compact.Length}");
+        }
+
         private sealed class StubHttpHandler : HttpMessageHandler
         {
             private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;

@@ -309,6 +309,29 @@ namespace GhCopilot.Core.Rhino
             return sb.ToString().TrimEnd();
         }
 
+        /// <summary>
+        /// Compact (~150-200 tokens) Turn-1 rule-only push summary for prompt-cache efficiency;
+        /// agent calls read_knowledge_skill(slug) only when full code examples are required.
+        /// </summary>
+        public static string FormatCompactRulesForPrompt(IReadOnlyList<RhinoKnowledgeEntry>? entries, int maxEntries = 2)
+        {
+            if (entries == null || entries.Count == 0 || maxEntries <= 0)
+                return string.Empty;
+
+            var sb = new StringBuilder();
+            sb.AppendLine("[MATCHED SKILL RULES — call read_knowledge_skill(slug) only for full code examples]:");
+            foreach (RhinoKnowledgeEntry entry in entries.Take(maxEntries))
+            {
+                string ruleSummary = (entry.WhenToUse ?? string.Empty).Replace("\r", " ").Replace("\n", " ").Trim();
+                if (string.IsNullOrWhiteSpace(ruleSummary))
+                    ruleSummary = (entry.MarkdownContent ?? string.Empty).Replace("\r", " ").Replace("\n", " ").Trim();
+                if (ruleSummary.Length > 180)
+                    ruleSummary = ruleSummary.Substring(0, 180) + "...";
+                sb.AppendLine($"- slug={entry.Slug} | {entry.Title}: {ruleSummary}");
+            }
+            return sb.ToString().TrimEnd();
+        }
+
         private static string NormalizeSearchText(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) return string.Empty;
