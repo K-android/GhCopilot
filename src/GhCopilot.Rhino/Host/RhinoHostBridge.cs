@@ -804,11 +804,18 @@ namespace GhCopilot.Rhino.Host
             bool isBridgeWrite = string.Equals(bridgeMode, "bridge_write", StringComparison.OrdinalIgnoreCase);
             bool isBridgeMode = isBridgeRead || isBridgeWrite;
 
-            List<LlmToolDeclaration> nativeTools = RhinoToolSchemaFactory.BuildBucketedToolDeclarations(
+            bool isGemini = string.Equals(LlmClient.NormalizeProvider(settings.Provider), "Gemini", StringComparison.OrdinalIgnoreCase);
+            List<LlmToolDeclaration> bucketedNative = RhinoToolSchemaFactory.BuildBucketedToolDeclarations(
                 effectiveUser,
                 isBridgeMode: isBridgeMode,
                 readOnlyBridge: isBridgeRead,
                 learnMode: learnMode);
+            List<LlmToolDeclaration> nativeTools = (isGemini && !learnMode)
+                ? RhinoToolSchemaFactory.BuildStaticAlphabeticalToolDeclarations(
+                    isBridgeMode: isBridgeMode,
+                    readOnlyBridge: isBridgeRead,
+                    learnMode: false)
+                : bucketedNative;
             List<LlmToolDeclaration> mcpTools = (learnMode || isBridgeRead)
                 ? new List<LlmToolDeclaration>()
                 : await _mcpManager
@@ -818,6 +825,9 @@ namespace GhCopilot.Rhino.Host
             var allTools = new List<LlmToolDeclaration>(nativeTools.Count + mcpTools.Count);
             allTools.AddRange(nativeTools);
             allTools.AddRange(mcpTools);
+            List<string>? allowedFunctionNames = (isGemini && !learnMode)
+                ? bucketedNative.Select(d => d.Name).Concat(mcpTools.Select(m => m.Name)).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+                : null;
 
             DocumentWorkspaceInfo? docWorkspace = null;
             try
@@ -966,7 +976,8 @@ namespace GhCopilot.Rhino.Host
                                 ReportStage("🧠 Thought: " + snapshot);
                         },
                         onStatusNotice: msg => ReportStage("⏳ " + msg),
-                        reasoningEffortOverride: turnEffort).ConfigureAwait(false);
+                        reasoningEffortOverride: turnEffort,
+                        allowedFunctionNames: allowedFunctionNames).ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(turnResult.FallbackNotice))
                     {
                         allNotes.Add(turnResult.FallbackNotice);

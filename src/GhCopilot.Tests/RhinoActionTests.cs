@@ -1332,14 +1332,62 @@ namespace GhCopilot.Tests
         [Fact]
         public void ResolveTurnReasoningEffort_UpgradesTurn1AndDropsExecutionTurns()
         {
+            Assert.True(GhCopilot.Core.Llm.LlmClient.UsesGeminiThinkingLevel("gemini-4-hydrogen"));
+            Assert.False(GhCopilot.Core.Llm.LlmClient.UsesGeminiThinkingLevel("gemini-2.5-flash"));
+
             string t1 = GhCopilot.Core.Llm.LlmClient.ResolveTurnReasoningEffort("gemini-4-hydrogen", turnNumber: 1, hasRecentError: false);
-            Assert.True(t1 == "medium" || t1 == "high", $"Expected Turn 1 effort >= medium, got '{t1}'");
+            Assert.Equal("high", t1);
 
             string t2Ok = GhCopilot.Core.Llm.LlmClient.ResolveTurnReasoningEffort("gemini-4-hydrogen", turnNumber: 2, hasRecentError: false);
             Assert.Equal("low", t2Ok);
 
             string t2Err = GhCopilot.Core.Llm.LlmClient.ResolveTurnReasoningEffort("gemini-4-hydrogen", turnNumber: 2, hasRecentError: true);
             Assert.Equal("medium", t2Err);
+        }
+
+        [Fact]
+        public async Task GenerateToolTurnAsync_GeminiHydrogen_UsesThinkingLevelAllowedFunctionsAndCachedTokens()
+        {
+            string? capturedBody = null;
+            var handler = new StubHttpHandler(req =>
+            {
+                capturedBody = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"inspect_rhino_scene\",\"args\":{}}}]}}],\"usageMetadata\":{\"promptTokenCount\":5000,\"cachedContentTokenCount\":4400,\"candidatesTokenCount\":25}}",
+                        System.Text.Encoding.UTF8,
+                        "application/json")
+                };
+            });
+            using var http = new HttpClient(handler);
+            using var client = new GhCopilot.Core.Llm.LlmClient(http);
+
+            var tools = RhinoToolSchemaFactory.BuildStaticAlphabeticalToolDeclarations();
+            var names = tools.ConvertAll(t => t.Name);
+            var sorted = new List<string>(names);
+            sorted.Sort(StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(sorted, names);
+
+            var res = await client.GenerateToolTurnAsync(
+                "test-key",
+                "gemini-4-hydrogen",
+                "Static system prompt",
+                new List<GhCopilot.Core.Llm.LlmToolTurnMessage>
+                {
+                    new GhCopilot.Core.Llm.LlmToolTurnMessage { Role = "user", Text = "Inspect scene" }
+                },
+                tools,
+                provider: "Gemini",
+                reasoningEffortOverride: "high",
+                allowedFunctionNames: new[] { "inspect_rhino_scene" });
+
+            Assert.NotNull(capturedBody);
+            Assert.Contains("\"thinkingLevel\":\"HIGH\"", capturedBody!);
+            Assert.DoesNotContain("thinkingBudget", capturedBody!);
+            Assert.Contains("\"mode\":\"ANY\"", capturedBody!);
+            Assert.Contains("\"allowedFunctionNames\":[\"inspect_rhino_scene\"]", capturedBody!);
+            Assert.Equal(4400, res.Usage.CacheReadTokens);
         }
 
         [Fact]

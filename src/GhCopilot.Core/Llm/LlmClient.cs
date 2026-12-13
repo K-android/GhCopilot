@@ -405,17 +405,19 @@ namespace GhCopilot.Core.Llm
             }
             else
             {
-                bool useThinking = SupportsGeminiThinkingBudget(modelId);
+                bool useLevel = UsesGeminiThinkingLevel(modelId);
+                bool useBudget = !useLevel && SupportsGeminiThinkingBudget(modelId);
                 var effortProfile = ResolveEffortProfile(modelId);
                 var generationConfig = new Dictionary<string, object>
                 {
-                    ["temperature"] = 0.2,
                     ["maxOutputTokens"] = effortProfile.ToolMaxOutputTokens
                 };
-                if (useThinking)
-                {
+                if (!useLevel)
+                    generationConfig["temperature"] = 0.2;
+                if (useLevel)
+                    generationConfig["thinkingConfig"] = new { thinkingLevel = MapToGeminiThinkingLevel(effortProfile.Effort) };
+                else if (useBudget)
                     generationConfig["thinkingConfig"] = new { thinkingBudget = effortProfile.GeminiThinkingBudget };
-                }
 
                 try
                 {
@@ -477,7 +479,8 @@ namespace GhCopilot.Core.Llm
             string? customEndpointUrl = null,
             Action<string>? onTextDelta = null,
             Action<string>? onStatusNotice = null,
-            string? reasoningEffortOverride = null)
+            string? reasoningEffortOverride = null,
+            IReadOnlyList<string>? allowedFunctionNames = null)
         {
             string cleanKey = SanitizeApiKey(apiKey);
             ValidateKeyAndModel(cleanKey, modelId, out string normalizedModel);
@@ -527,7 +530,8 @@ namespace GhCopilot.Core.Llm
                     cancellationToken,
                     onTextDelta,
                     onStatusNotice,
-                    reasoningEffortOverride);
+                    reasoningEffortOverride,
+                    allowedFunctionNames);
             }
 
             string effectiveProvider = normalizedProvider;
@@ -654,7 +658,8 @@ namespace GhCopilot.Core.Llm
             CancellationToken cancellationToken,
             Action<string>? onTextDelta = null,
             Action<string>? onStatusNotice = null,
-            string? reasoningEffortOverride = null)
+            string? reasoningEffortOverride = null,
+            IReadOnlyList<string>? allowedFunctionNames = null)
         {
             string baseEndpoint = string.IsNullOrWhiteSpace(customEndpointUrl) ? _baseUrl : customEndpointUrl!.TrimEnd('/');
             string url = $"{baseEndpoint}/models/{Uri.EscapeDataString(normalizedModelId)}:generateContent";
@@ -773,15 +778,19 @@ namespace GhCopilot.Core.Llm
 
                 bool hasRecentErr = HasRecentToolError(messages);
                 var effortProfile = ResolveEffortProfile(normalizedModelId, hasRecentErr, reasoningEffortOverride);
-                bool useThinkingCap = SupportsGeminiThinkingBudget(normalizedModelId);
+                bool useThinkingLevel = UsesGeminiThinkingLevel(normalizedModelId);
+                bool useThinkingCap = !useThinkingLevel && SupportsGeminiThinkingBudget(normalizedModelId);
                 int thinkingBudget = useThinkingCap ? effortProfile.GeminiThinkingBudget : 0;
 
                 var genCfg = new Dictionary<string, object>
                 {
-                    ["temperature"] = 0.1,
                     ["maxOutputTokens"] = effortProfile.ToolMaxOutputTokens
                 };
-                if (useThinkingCap)
+                if (!useThinkingLevel)
+                    genCfg["temperature"] = 0.1;
+                if (useThinkingLevel)
+                    genCfg["thinkingConfig"] = new { thinkingLevel = MapToGeminiThinkingLevel(effortProfile.Effort) };
+                else if (useThinkingCap)
                     genCfg["thinkingConfig"] = new { thinkingBudget = thinkingBudget };
 
                 var payload = new Dictionary<string, object>
@@ -794,8 +803,10 @@ namespace GhCopilot.Core.Llm
                 if (tools != null && tools.Count > 0)
                 {
                     var decls = new List<object>(tools.Count);
+                    var declaredNameSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     foreach (LlmToolDeclaration t in tools)
                     {
+                        declaredNameSet.Add(t.Name);
                         decls.Add(new
                         {
                             name = t.Name,
@@ -804,7 +815,22 @@ namespace GhCopilot.Core.Llm
                         });
                     }
                     payload["tools"] = new[] { new { functionDeclarations = decls } };
-                    payload["toolConfig"] = new { functionCallingConfig = new { mode = "AUTO" } };
+
+                    List<string>? filteredAllowed = null;
+                    if (allowedFunctionNames != null && allowedFunctionNames.Count > 0)
+                    {
+                        var seenAllowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        filteredAllowed = new List<string>();
+                        foreach (string an in allowedFunctionNames)
+                        {
+                            if (!string.IsNullOrWhiteSpace(an) && declaredNameSet.Contains(an) && seenAllowed.Add(an))
+                                filteredAllowed.Add(an);
+                        }
+                    }
+
+                    payload["toolConfig"] = (filteredAllowed != null && filteredAllowed.Count > 0)
+                        ? (object)new { functionCallingConfig = new { mode = "ANY", allowedFunctionNames = filteredAllowed } }
+                        : new { functionCallingConfig = new { mode = "AUTO" } };
                 }
 
                 requestJson = JsonSerializer.Serialize(payload);
@@ -814,6 +840,7 @@ namespace GhCopilot.Core.Llm
                 foreach (JsonDocument d in tempDocs) d.Dispose();
             }
 
+            bool hasAnyThinkingConfig = UsesGeminiThinkingLevel(normalizedModelId) || SupportsGeminiThinkingBudget(normalizedModelId);
             if (onTextDelta != null)
             {
                 try
@@ -823,7 +850,7 @@ namespace GhCopilot.Core.Llm
                         normalizedModelId,
                         baseEndpoint,
                         requestJson,
-                        SupportsGeminiThinkingBudget(normalizedModelId),
+                        hasAnyThinkingConfig,
                         timeout,
                         cancellationToken,
                         onTextDelta,
@@ -847,7 +874,7 @@ namespace GhCopilot.Core.Llm
                 request.Headers.Add("x-goog-api-key", apiKey);
                 responseBody = await SendAndReadBodyAsync(request, apiKey, timeout, cancellationToken, "Gemini", normalizedModelId, onStatusNotice).ConfigureAwait(false);
             }
-            catch (LlmApiException apiEx) when (apiEx.StatusCode == HttpStatusCode.BadRequest && SupportsGeminiThinkingBudget(normalizedModelId))
+            catch (LlmApiException apiEx) when (apiEx.StatusCode == HttpStatusCode.BadRequest && hasAnyThinkingConfig)
             {
                 // Fallback automatically if a proxy or model variant rejects thinkingConfig.
                 string fallbackJson = StripThinkingConfigFromJson(requestJson);
@@ -925,6 +952,12 @@ namespace GhCopilot.Core.Llm
             {
                 turnResult.Usage.PromptTokens = ReadNonNegativeInt(usageEl, "promptTokenCount");
                 turnResult.Usage.ResponseTokens = ReadNonNegativeInt(usageEl, "candidatesTokenCount");
+                int cachedTokens = ReadNonNegativeInt(usageEl, "cachedContentTokenCount");
+                if (cachedTokens > 0)
+                {
+                    turnResult.Usage.CacheReadTokens = cachedTokens;
+                    RecordGeminiCacheHitTelemetry(normalizedModelId, cachedTokens, turnResult.Usage.PromptTokens);
+                }
                 if (turnResult.Usage.ResponseTokens == 0)
                 {
                     int tot = ReadNonNegativeInt(usageEl, "totalTokenCount");
@@ -1465,17 +1498,19 @@ namespace GhCopilot.Core.Llm
             }
 
             var effortProfile = ResolveEffortProfile(modelId);
+            bool useLevelGraph = UsesGeminiThinkingLevel(modelId);
             var generationConfig = new Dictionary<string, object>
             {
-                ["temperature"] = 0.1,
                 ["maxOutputTokens"] = effortProfile.GraphMaxOutputTokens,
                 ["responseMimeType"] = "application/json",
                 ["responseJsonSchema"] = responseJsonSchema
             };
-            if (SupportsGeminiThinkingBudget(modelId))
-            {
+            if (!useLevelGraph)
+                generationConfig["temperature"] = 0.1;
+            if (useLevelGraph)
+                generationConfig["thinkingConfig"] = new { thinkingLevel = MapToGeminiThinkingLevel(effortProfile.Effort) };
+            else if (SupportsGeminiThinkingBudget(modelId))
                 generationConfig["thinkingConfig"] = new { thinkingBudget = effortProfile.GeminiThinkingBudget };
-            }
 
             try
             {
@@ -1859,7 +1894,7 @@ namespace GhCopilot.Core.Llm
             }
         }
 
-        internal static string NormalizeProvider(string? provider)
+        public static string NormalizeProvider(string? provider)
         {
             if (string.IsNullOrWhiteSpace(provider))
             {
@@ -2343,7 +2378,10 @@ namespace GhCopilot.Core.Llm
                                     innerException: ex);
                             }
 
-                            return ParseGeminiSseLines(lines, onTextDelta: null);
+                            var parsedStream = ParseGeminiSseLines(lines, onTextDelta: null);
+                            if (parsedStream.Usage.CacheReadTokens > 0)
+                                RecordGeminiCacheHitTelemetry(normalizedModelId, parsedStream.Usage.CacheReadTokens, parsedStream.Usage.PromptTokens);
+                            return parsedStream;
                         }
                     }
                 }
@@ -2468,8 +2506,13 @@ namespace GhCopilot.Core.Llm
                     {
                         int pt = ReadNonNegativeInt(usageEl, "promptTokenCount");
                         int rt = ReadNonNegativeInt(usageEl, "candidatesTokenCount");
+                        int cached = ReadNonNegativeInt(usageEl, "cachedContentTokenCount");
                         if (pt > 0) result.Usage.PromptTokens = pt;
                         if (rt > 0) result.Usage.ResponseTokens = rt;
+                        if (cached > 0)
+                        {
+                            result.Usage.CacheReadTokens = cached;
+                        }
                         if (rt == 0)
                         {
                             int tot = ReadNonNegativeInt(usageEl, "totalTokenCount");
@@ -2494,13 +2537,47 @@ namespace GhCopilot.Core.Llm
             return result;
         }
 
+        public static bool UsesGeminiThinkingLevel(string? normalizedModelId)
+        {
+            if (string.IsNullOrWhiteSpace(normalizedModelId)) return false;
+            return normalizedModelId!.Trim().StartsWith("gemini-4", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static string MapToGeminiThinkingLevel(string? effort)
+        {
+            switch ((effort ?? string.Empty).Trim().ToLowerInvariant())
+            {
+                case "low":
+                    return "LOW";
+                case "high":
+                    return "HIGH";
+                default:
+                    return "MEDIUM";
+            }
+        }
+
         private static bool SupportsGeminiThinkingBudget(string normalizedModelId)
         {
             if (string.IsNullOrWhiteSpace(normalizedModelId)) return false;
             string m = normalizedModelId.Trim().ToLowerInvariant();
             return m.StartsWith("gemini-2.5", StringComparison.Ordinal) ||
-                   m.StartsWith("gemini-3", StringComparison.Ordinal) ||
-                   m.StartsWith("gemini-4", StringComparison.Ordinal);
+                   m.StartsWith("gemini-3", StringComparison.Ordinal);
+        }
+
+        private static void RecordGeminiCacheHitTelemetry(string modelId, int cachedTokens, int promptTokens)
+        {
+            try
+            {
+                int pct = promptTokens > 0 ? (int)Math.Round(100.0 * cachedTokens / promptTokens) : 0;
+                LlmDiagnosticsLog.Record(new LlmDiagnosticEvent
+                {
+                    Provider = "Gemini",
+                    ModelId = modelId ?? string.Empty,
+                    Outcome = "cache_hit",
+                    RawMessage = $"Gemini implicit cache hit: {cachedTokens}/{promptTokens} tokens ({pct}%)"
+                });
+            }
+            catch { }
         }
 
         private static bool HasRecentToolError(IReadOnlyList<LlmToolTurnMessage>? messages)
@@ -2520,14 +2597,22 @@ namespace GhCopilot.Core.Llm
         }
 
         /// <summary>
-        /// Splits reasoning effort by turn: upgrades Turn-1 planning from "low" to "medium"
-        /// (preserving "high" when configured), and drops Turns 2+ execution to "low" unless recovering from a tool error.
+        /// Splits reasoning effort by turn:
+        /// - Gemini 4 Hydrogen: Turn 1 uses HIGH for spatial planning, Turns 2+ drop to LOW (MEDIUM on error).
+        /// - Other models: Turn 1 upgrades LOW -> MEDIUM (preserving HIGH), Turns 2+ drop to LOW (MEDIUM on error).
         /// </summary>
         public static string ResolveTurnReasoningEffort(
             string? normalizedModelId,
             int turnNumber,
             bool hasRecentError = false)
         {
+            string lower = (normalizedModelId ?? string.Empty).ToLowerInvariant();
+            if (UsesGeminiThinkingLevel(normalizedModelId) && lower.IndexOf("hydrogen", StringComparison.Ordinal) >= 0)
+            {
+                if (turnNumber <= 1) return "high";
+                return hasRecentError ? "medium" : "low";
+            }
+
             string configured = Settings.AppSettings.Load().GetEffortForModel(normalizedModelId);
             if (turnNumber <= 1)
             {

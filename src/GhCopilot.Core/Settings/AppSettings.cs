@@ -43,6 +43,9 @@ namespace GhCopilot.Core.Settings
         public System.Collections.Generic.Dictionary<string, string> ModelReasoningEfforts { get; set; } =
             new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+        [JsonPropertyName("enableNeonEscalation")]
+        public bool EnableNeonEscalation { get; set; } = false;
+
         public static string NormalizeReasoningEffort(string? effort)
         {
             if (string.IsNullOrWhiteSpace(effort))

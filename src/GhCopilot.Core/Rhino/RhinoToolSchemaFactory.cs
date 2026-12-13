@@ -307,6 +307,21 @@ namespace GhCopilot.Core.Rhino
             return result;
         }
 
+        /// <summary>
+        /// Returns the full static tool schema set sorted strictly alphabetically so Gemini implicit prefix caching
+        /// sees a byte-identical large (>4,096 token) prefix across turns, while toolConfig.allowedFunctionNames filters selection.
+        /// </summary>
+        public static List<LlmToolDeclaration> BuildStaticAlphabeticalToolDeclarations(
+            bool isBridgeMode = false,
+            bool readOnlyBridge = false,
+            bool learnMode = false)
+        {
+            List<LlmToolDeclaration> raw = learnMode
+                ? BuildReadOnlyLearnToolDeclarations()
+                : (isBridgeMode ? BuildBridgeToolDeclarations(readOnlyBridge) : BuildToolDeclarations());
+            return raw.OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
         public static List<LlmToolDeclaration> BuildReadOnlyLearnToolDeclarations()
         {
             return BuildToolDeclarations()
